@@ -45,3 +45,5 @@ technology.sky130:
 
   # Build the chip-level IO ring (read by chip drivers)
   use_io_cells: bool
+
+drc.pegasus.exclude_io_cells: bool

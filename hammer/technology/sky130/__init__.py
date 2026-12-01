@@ -2094,6 +2094,8 @@ def pegasus_drc_blackbox_io_cells(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerDRCTool) and ht.tool_config_prefix() == "drc.pegasus", (
         "Exlude IOs only for Pegasus DRC"
     )
+    if not ht.get_setting("drc.pegasus.exclude_io_cells"):
+        return True
     drc_box = ""
     io_cell_names = [
         "sky130_ef_io__*"

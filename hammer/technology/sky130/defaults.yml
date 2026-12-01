@@ -81,6 +81,8 @@ drc.magic.rcfile_meta: lazysubst
 lvs.netgen.setup_file: "${technology.sky130.sky130A}/libs.tech/netgen/setup.tcl"
 lvs.netgen.setup_file_meta: lazysubst
 
+drc.pegasus.exclude_io_cells: true # Leave the sky130_ef_io__* IO cells out of Pegasus DRC; false checks them
+
 # Set some defaults for this technology.
 vlsi:
   core:
