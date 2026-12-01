@@ -2474,7 +2474,7 @@ def store_checkpoint(stage_key: str, stage: str, step: str, path: Path,
                      **provenance: Any) -> int:
     """Upsert one sub-step checkpoint (file gzipped, directory tarred).
 
-    One row per (stage_key, step); a newer attempt replaces the old data.
+    One row per (stage_key, step); a newer attempt replaces its data and provenance.
     Returns the stored size in bytes.
     """
     path = Path(path)
@@ -2513,6 +2513,8 @@ def store_checkpoint(stage_key: str, stage: str, step: str, path: Path,
                         stage = EXCLUDED.stage,
                         saved_seconds = EXCLUDED.saved_seconds,
                         saved_cpu_seconds = EXCLUDED.saved_cpu_seconds,
+                        owner = current_user,
+                        {", ".join(f"{c} = EXCLUDED.{c}" for c in cols)},
                         created_at = NOW()""",
                 [stage_key, stage, step, psycopg2.Binary(inline), len(data), is_dir,
                  saved_seconds, saved_cpu_seconds] + vals)
@@ -2570,7 +2572,7 @@ def fetch_checkpoint(stage_key: Optional[str] = None, step: Optional[str] = None
         where.append("id = %s")
         params.append(ckpt_id)
     sql = (f"SELECT id, stage_key, stage, step, data, size_bytes, is_dir, saved_seconds, "
-           f"saved_cpu_seconds "
+           f"saved_cpu_seconds, owner, workspace, design "
            f"FROM {FQ_CHECKPOINT} WHERE " + " AND ".join(where))
     sql += " ORDER BY created_at DESC LIMIT 1"
     with _connect() as conn:

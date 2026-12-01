@@ -1037,12 +1037,13 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
               f"Confirmed: {', '.join(confirmed)}.")
         return 1
     path = Path(args.rundir) / f"pre_{step}"
+    obj_dir = os.path.realpath(os.path.dirname(os.path.abspath(args.rundir)))
     size = pd_store.store_checkpoint(
         key, stage_tag, step, path,
-        design=args.design or os.environ.get("HAMMER_AIRFLOW_DESIGN"),
+        design=args.design or os.environ.get("HAMMER_AIRFLOW_DESIGN") or os.path.basename(obj_dir),
         module=args.module, project=args.project,
         triggering_user=os.environ.get("HAMMER_AIRFLOW_TRIGGERING_USER"),
-        workspace=os.environ.get("HAMMER_AIRFLOW_WORKSPACE"))
+        workspace=os.environ.get("HAMMER_AIRFLOW_WORKSPACE") or os.path.dirname(obj_dir))
     print(f"Pushed pre_{step} ({size / 1e6:.1f} MB compressed) for stage "
           f"{stage_tag}. A rerun with matching inputs resumes from it; "
           f"see it with: studio checkpoints")

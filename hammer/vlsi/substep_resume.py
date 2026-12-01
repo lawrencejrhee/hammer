@@ -383,7 +383,7 @@ def _db_enabled(driver: Optional[Any] = None) -> bool:
     return True
 
 
-def _provenance(driver: Any) -> dict:
+def _provenance(driver: Any, rundir: str) -> dict:
     project = os.environ.get("HAMMER_PD_PROJECT")
     if not project:
         try:
@@ -391,12 +391,13 @@ def _provenance(driver: Any) -> dict:
             project = sledge_settings.text(driver, "vlsi.pd_cache.project")
         except Exception:
             project = None
+    obj_dir = os.path.dirname(os.path.abspath(rundir))
     return {
         "triggering_user": os.environ.get("HAMMER_AIRFLOW_TRIGGERING_USER"),
         "dag_id": os.environ.get("HAMMER_AIRFLOW_DAG_ID"),
         "dag_run_id": os.environ.get("HAMMER_AIRFLOW_RUN_ID"),
-        "workspace": os.environ.get("HAMMER_AIRFLOW_WORKSPACE"),
-        "design": os.environ.get("HAMMER_AIRFLOW_DESIGN"),
+        "workspace": os.environ.get("HAMMER_AIRFLOW_WORKSPACE") or os.path.dirname(obj_dir),
+        "design": os.environ.get("HAMMER_AIRFLOW_DESIGN") or os.path.basename(obj_dir),
         "project": project,
     }
 
@@ -404,6 +405,13 @@ def _provenance(driver: Any) -> dict:
 def _log_info(driver: Any, msg: str) -> None:
     try:
         driver.log.info(msg)
+    except Exception:
+        pass
+
+
+def _log_warning(driver: Any, msg: str) -> None:
+    try:
+        driver.log.warning(msg)
     except Exception:
         pass
 
@@ -480,7 +488,7 @@ def push_checkpoint_db(driver: Any, stage_tag: str, rundir: str,
                                              saved_cpu_seconds=_cpu_saved(
                                                  rundir, confirmed[0], step),
                                              module=module,
-                                             **_provenance(driver))
+                                             **_provenance(driver, rundir))
         except Exception as exc:
             # say why the push was skipped (an oversized checkpoint is the
             # common case) instead of vanishing into the outer catch-all
@@ -533,6 +541,43 @@ def clear_checkpoint_db(driver: Any, stage_tag: str,
         return 0
 
 
+def _producer_moves(rec: Dict[str, Any], rundir: str) -> Optional[Dict[str, str]]:
+    """The obj_dir (the row's workspace/design) and working directory a checkpoint was pushed from, each mapped to
+    this run's, or None when the row does not name them."""
+    workspace, design = rec.get("workspace"), rec.get("design")
+    if not (isinstance(workspace, str) and os.path.isabs(workspace) and ".." not in workspace.split("/")
+            and isinstance(design, str) and design not in ("", ".", "..") and "/" not in design):
+        return None
+    from hammer.vlsi import pd_cache
+    stored_obj = os.path.normpath(os.path.join(workspace, design))
+    obj_dir = os.path.dirname(os.path.abspath(rundir))
+    moves = {stored_obj: obj_dir}
+    stored_work, cwd = pd_cache._work_dir_beside(stored_obj, obj_dir), pd_cache._current_dir()
+    if stored_work is not None and cwd is not None:
+        moves[stored_work] = cwd
+    return moves
+
+
+def _materialize_db_checkpoint(rec: Dict[str, Any], rundir: str) -> Optional[str]:
+    """Write a fetched checkpoint into rundir with its absolute links into the producer's obj_dir and working
+    directory pointed at this run's, and return None, or why it cannot be used after removing it again."""
+    from hammer.vlsi import pd_cache, pd_store
+    moves = _producer_moves(rec, rundir) if rec.get("is_dir") else {}
+    if moves is None:
+        return "its row does not name the build directory it was pushed from"
+    dest = pd_store.materialize_checkpoint(rec, Path(rundir))
+    if not moves:
+        return None
+    if os.path.islink(dest) or not os.path.isdir(dest):
+        _remove_checkpoint(str(dest))
+        return "it is not a plain directory"
+    _, problems = pd_cache._relink_restored_links(Path(dest), moves)
+    if problems:
+        _remove_checkpoint(str(dest))
+        return f"could not point {'; '.join(problems[:5])} at {os.path.dirname(os.path.abspath(rundir))}"
+    return None
+
+
 def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str,
                       skip: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
     """No usable local checkpoint: try the database. Downloads the newest
@@ -558,8 +603,11 @@ def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str,
         if marker is not None and marker.get("stage_key") == key:
             if step in marker.get("burned", []) or step == marker.get("resumed_from"):
                 return None
-        from pathlib import Path
-        pd_store.materialize_checkpoint(rec, Path(rundir))
+        problem = _materialize_db_checkpoint(rec, rundir)
+        if problem is not None:
+            _log_warning(driver, f"Checkpoint pre_{step} in the database cannot be used here: {problem}. "
+                                 "Starting from scratch instead.")
+            return None
         _log_info(driver, f"Fetched checkpoint pre_{step} "
                           f"({rec['size_bytes'] / 1e6:.1f} MB) from the database.")
         return {"step": step, "saved_seconds": rec.get("saved_seconds"),
@@ -582,9 +630,10 @@ def ensure_step_checkpoint(driver: Any, stage_tag: str, rundir: str, step_name: 
             from hammer.vlsi import pd_store
             rec = pd_store.fetch_checkpoint(key, step=step_name)
             if rec is not None:
-                from pathlib import Path
-                pd_store.materialize_checkpoint(rec, Path(rundir))
-                return True, "database"
+                problem = _materialize_db_checkpoint(rec, rundir)
+                if problem is None:
+                    return True, "database"
+                return False, f"the database checkpoint for step '{step_name}' cannot be used here: {problem}."
         local = sorted(os.path.basename(p)[len("pre_"):]
                        for p in glob.glob(os.path.join(rundir, "pre_*"))
                        if _checkpoint_present(rundir, os.path.basename(p)[len("pre_"):]))

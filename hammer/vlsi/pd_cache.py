@@ -411,6 +411,12 @@ def _stored_work_dir(rundir_path: Path, orig_obj: Optional[str], new_obj: str) -
             return work
     except (OSError, ValueError, AttributeError):
         pass
+    return _work_dir_beside(orig_obj, new_obj)
+
+
+def _work_dir_beside(orig_obj: Optional[str], new_obj: str) -> Optional[str]:
+    """The dir holding the stored obj_dir where the current working directory holds this obj_dir, or None."""
+    cwd = _current_dir()
     if orig_obj is None or cwd is None:
         return None
     for c in {os.path.normpath(cwd), os.path.realpath(cwd)}:
