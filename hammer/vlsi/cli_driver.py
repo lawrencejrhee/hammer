@@ -171,6 +171,24 @@ def dump_config_to_json_file_if_changed(output_path: str, config: dict) -> None:
     with open(output_path, "w") as f:
         f.write(text)
 
+def _file_holds(path: str, text: str, inputs: List[str]) -> bool:
+    """Whether the file at path already holds exactly text and, as make sees it, is not older than any of inputs."""
+    try:
+        mtime = os.stat(path).st_mtime_ns
+        if any(os.stat(i).st_mtime_ns > mtime for i in inputs):
+            return False
+        with open(path, "r") as f:
+            return f.read() == text
+    except (OSError, ValueError):
+        return False
+
+# The CLIDriver actions that build a stage's input config from another stage's output config.
+BRIDGE_ACTIONS = frozenset({
+    "synthesis_to_par_action", "synthesis_to_sim_action", "par_to_sim_action", "hier_par_to_syn_action",
+    "par_to_drc_action", "par_to_lvs_action", "syn_to_power_action", "par_to_power_action", "sim_to_power_action",
+    "synthesis_to_formal_action", "par_to_formal_action", "synthesis_to_timing_action", "par_to_timing_action",
+})
+
 def dump_config_to_yaml_file(output_path: str, config: dict) -> None:
     """
     Helper function to dump the given config in YAML form
@@ -2365,6 +2383,10 @@ class CLIDriver:
                 print(err, file=sys.stderr)
             return 1
         else:
+            if (getattr(action_func, "__name__", "") in BRIDGE_ACTIONS and not legacy_hammer.is_legacy_hammer(driver)
+                    and _file_holds(args["output"], output_str, args.get("configs") or [])):
+                print("Action {action} config output in {file} is unchanged".format(action=action, file=args["output"]))
+                return 0
             with open(args["output"], "w") as f:
                 f.write(output_str)
             print("Action {action} config output written to {file}".format(action=action, file=args["output"]))
