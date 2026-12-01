@@ -1565,16 +1565,15 @@ def delete_blobs(**filters: Any) -> int:
             "--user/--design/--stage/--before/--after/--sha (or use wipe-blobs)."
         )
     conn = _connect()
-    conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            # the bytes live in the chunk table with no cascade, so drop them
-            # first or a delete frees nothing
-            cur.execute(
-                f"DELETE FROM {FQ_BLOB_CHUNK} WHERE sha256 IN "
-                f"(SELECT sha256 FROM {FQ_BLOB}{where})", params)
-            cur.execute(f"DELETE FROM {FQ_BLOB}{where}", params)
-            return cur.rowcount
+            cur.execute(f"DELETE FROM {FQ_BLOB}{where} RETURNING sha256", params)
+            gone = [row[0] for row in cur.fetchall()]
+            # the chunks have no cascade, and this later statement also sees those of a store that committed meanwhile
+            if gone:
+                cur.execute(f"DELETE FROM {FQ_BLOB_CHUNK} WHERE sha256 = ANY(%s)", (gone,))
+        conn.commit()
+        return len(gone)
     finally:
         conn.close()
 
