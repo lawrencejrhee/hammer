@@ -1262,8 +1262,11 @@ class HammerDatabase:
         stagePath = set()
 
         new_db_contents = json.loads(config_json if config_json is not None else self.get_database_json())
+        # vlsi.builtins.* describe the config files given, not the design, and differ between syn's and par's inputs.
         _MASTER_DB_SKIP_KEYS = ({"vlsi.hammer_dir"} | run_control_keys(new_db_contents)
-                                | run_control_keys(master_db_contents or {}))
+                                | run_control_keys(master_db_contents or {})
+                                | {k for db in (new_db_contents, master_db_contents or {}) for k in db
+                                   if k.startswith("vlsi.builtins.")})
 
         def curStageCheck(tag:str, stage:str):
             keyChangeFlag = False
