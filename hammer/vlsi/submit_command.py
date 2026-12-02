@@ -11,6 +11,7 @@ import termios
 import sys
 import os
 import datetime
+import time
 from abc import abstractmethod
 from functools import reduce
 from typing import Any, Dict, List, Tuple, NamedTuple, Optional
@@ -366,3 +367,28 @@ class HammerSlurmSubmitCommand(HammerSubmitCommand):
             os.path.exists(cwd)
 
         return output_buf, proc.returncode
+
+
+OUTPUT_WAIT_SECONDS = 90.0
+OUTPUT_POLL_SECONDS = 1.0
+
+
+def output_file_visible(path: str, logger: HammerVLSILoggingContext) -> bool:
+    """Whether path is a file, rereading its directory for up to OUTPUT_WAIT_SECONDS while NFS caches it as missing."""
+    if os.path.isfile(path):
+        return True
+    directory = os.path.dirname(path) or os.curdir
+    start = time.monotonic()
+    while True:
+        try:
+            os.listdir(directory)
+        except OSError:
+            pass
+        waited = time.monotonic() - start
+        if os.path.isfile(path):
+            logger.warning(f"{path} was not visible when the tool exited; "
+                           f"rereading {directory} found it after {waited:.1f} s")
+            return True
+        if waited >= OUTPUT_WAIT_SECONDS:
+            return False
+        time.sleep(min(OUTPUT_POLL_SECONDS, OUTPUT_WAIT_SECONDS - waited))

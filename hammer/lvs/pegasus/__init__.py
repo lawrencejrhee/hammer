@@ -4,6 +4,7 @@
 
 from hammer.vlsi import HammerToolStep
 from hammer.vlsi import HammerLVSTool
+from hammer.vlsi.submit_command import output_file_visible
 from hammer.common.cadence import CadenceTool
 from hammer.logging import HammerVLSILogging
 from hammer.utils import HammerFiletype, get_filetype
@@ -83,7 +84,7 @@ class PegasusLVS(HammerLVSTool, CadenceTool):
         HammerVLSILogging.enable_tag = True
 
         self._pegasus_completed = (self._pegasus_exit_status == 0
-                                   and os.path.isfile(self.lvs_results_file))
+                                   and output_file_visible(self.lvs_results_file, self.logger))
         if not self._pegasus_completed:
             self.logger.error(
                 f"Pegasus LVS did not complete (exit status {self._pegasus_exit_status}, "

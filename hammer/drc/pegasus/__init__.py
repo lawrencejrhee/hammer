@@ -4,6 +4,7 @@
 
 from hammer.vlsi import HammerToolStep
 from hammer.vlsi import HammerDRCTool
+from hammer.vlsi.submit_command import output_file_visible
 from hammer.common.cadence import CadenceTool
 from hammer.logging import HammerVLSILogging
 
@@ -81,7 +82,7 @@ class PegasusDRC(HammerDRCTool, CadenceTool):
         HammerVLSILogging.enable_tag = True
 
         self._pegasus_completed = (
-            self._pegasus_exit_status == 0 and os.path.isfile(self.drc_results_file)
+            self._pegasus_exit_status == 0 and output_file_visible(self.drc_results_file, self.logger)
         )
         if not self._pegasus_completed:
             self.logger.error(
