@@ -411,6 +411,10 @@ step "hammer plugins (editable, any that sit next to this checkout)"
 # install any that are present so a chipyard integration is ready without a
 # manual pip step. A standalone hammer clone simply finds none. Skip with
 # SLEDGE_NO_PLUGINS=1.
+_checkout_in_venv() { [ "$(_hammer_of .venv/bin/python)" -ef hammer/vlsi/__init__.py ]; }
+_hammer_version() { .venv/bin/python -I -c 'import importlib.metadata as m; print(m.version("hammer-vlsi"))'; }
+_ours=""
+if _checkout_in_venv; then _ours="$(_hammer_version)"; fi
 _installed="|"
 _install_plugin() {
     # One that is next to this checkout can be in your Python too.
@@ -419,6 +423,17 @@ _install_plugin() {
     _installed="$_installed$folder|"
     echo "  installing $(basename "$1")${2:+, which $2 has}"
     _install -e "$1"
+    # Its hammer-vlsi requirement can make the installer put a copy or a release of Hammer in this checkout's place.
+    if [ -n "$_ours" ] && ! _checkout_in_venv; then
+        _got="$(_hammer_version)"
+        _install --no-deps -e .
+        if [ "$_got" != "$_ours" ]; then
+            echo "ERROR: $(basename "$1") does not accept this checkout's hammer-vlsi $_ours; installing it" >&2
+            echo "       brought in $_got. Let its hammer-vlsi requirement allow $_ours, or set" >&2
+            echo "       SLEDGE_NO_PLUGINS=1, then run setup again." >&2
+            exit 1
+        fi
+    fi
 }
 if [ -z "${SLEDGE_NO_PLUGINS:-}" ]; then
     shopt -s nullglob

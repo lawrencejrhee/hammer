@@ -19,7 +19,7 @@ jobs:
           python-version: "3.11"
       - name: Build
         # Stamp the release tag as the package version (pyproject carries a
-        # placeholder 0.0.0), then build sdist + wheel with hatchling.
+        # development version), then build sdist + wheel with hatchling.
         run: |
           uv version ${{ github.event.release.tag_name }}
           uv build

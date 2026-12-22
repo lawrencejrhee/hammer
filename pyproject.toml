@@ -1,6 +1,7 @@
 [project]
 name = "hammer-vlsi"
-version = "0.0.0"
+# Above the last release, so a plugin that asks for hammer-vlsi 1.x keeps an editable checkout; a release sets its own.
+version = "1.3.0.dev0"
 description = "Hammer is a physical design framework that wraps around vendor specific technologies and tools to provide a single API to create ASICs."
 authors = [
     {name = "Colin Schmidt", email = "colin.schmidt@sifive.com"},
