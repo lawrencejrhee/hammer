@@ -5,6 +5,8 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +19,13 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") 
 @pytest.fixture(scope="module")
 def tools(tmp_path_factory):
     return fake_postgres.system_tools(tmp_path_factory.mktemp("tools"))
+
+
+@pytest.fixture
+def short_path():
+    """A folder whose name leaves room for a Unix socket path, which is at most 107 characters."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        yield Path(folder)
 
 
 class Box:
@@ -50,8 +59,8 @@ class Box:
         return (self.root / "password").read_text().strip()
 
 
-def test_setup_creates_a_password_protected_cluster_with_both_databases(tmp_path, tools) -> None:
-    box = Box(tmp_path, tools)
+def test_setup_creates_a_password_protected_cluster_with_both_databases(tmp_path, short_path, tools) -> None:
+    box = Box(tmp_path, tools, pg_dir=short_path / "postgres")
     res = box.run("setup")
     assert res.returncode == 0, res.stderr
     [initdb] = box.calls("initdb")
@@ -246,14 +255,24 @@ def test_a_port_taken_only_on_ipv6_localhost_counts_as_taken(tmp_path, tools) ->
     assert f"port {box.port} is in use by another program" in res.stdout
 
 
-def test_a_data_dir_with_a_comma_gets_tcp_only(tmp_path, tools) -> None:
-    box = Box(tmp_path, tools, pg_dir=tmp_path / "pg,data")
+def test_a_data_dir_with_a_comma_gets_tcp_only(tmp_path, short_path, tools) -> None:
+    box = Box(tmp_path, tools, pg_dir=short_path / "pg,data")
     res = box.run("setup")
     assert res.returncode == 0, res.stderr
     assert "has a comma or backslash" in res.stdout
     conf = (box.root / "data" / "postgresql.conf").read_text()
     assert re.findall(r"^unix_socket_directories = (.*)$", conf, re.M) == ["''"]
     assert (box.root / "data" / "databases").read_text().split() == ["airflow_alice", "sledgehammer_studio"]
+
+
+@pytest.mark.parametrize("length", [92, 93])
+def test_only_a_data_dir_with_too_long_a_path_gets_tcp_only(tmp_path, short_path, tools, length) -> None:
+    box = Box(tmp_path, tools, pg_dir=short_path / ("d" * (length - len(str(short_path)) - 1)))
+    res = box.run("setup")
+    assert res.returncode == 0, res.stderr
+    assert ("is too long a path" in res.stdout) == (length == 93)
+    conf = (box.root / "data" / "postgresql.conf").read_text()
+    assert re.findall(r"^unix_socket_directories = (.*)$", conf, re.M) == [f"'{box.root}'" if length == 92 else "''"]
 
 
 def test_the_server_does_not_inherit_the_secrets(tmp_path, tools) -> None:

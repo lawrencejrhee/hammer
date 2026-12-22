@@ -64,7 +64,7 @@ case "$*" in
             *psycopg2-binary*) touch "$flags/psycopg2" ;;
         esac ;;
     "-c import psycopg2") [ -e "$flags/psycopg2" ] || exit 1 ;;
-    "-c import gds"*) [ -e "$flags/$who-${*##* }" ] || exit 1 ;;
+    "-c import gds"*) [ -e "$flags/$who-${2#import }" ] || exit 1 ;;
     *'find_spec("hammer.vlsi")'*) echo "@HAMMER@/hammer/vlsi/__init__.py" ;;
     *'version("hammer-vlsi")'*) echo 1.3.0.dev0 ;;
     *"sys.exit(not "*version_info*) [ ! -e "$flags/venv-python-3.9" ] || exit 1 ;;

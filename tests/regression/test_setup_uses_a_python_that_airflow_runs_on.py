@@ -12,6 +12,7 @@ def on(tmp_path, monkeypatch):
     def pick(version, *others):
         for name in others:
             fake_postgres.executable(tmp_path / "bin" / name, "#!/bin/sh\n")
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(tmp_path / "checkout"))
         monkeypatch.setenv("PATH", str(tmp_path / "bin"))
         monkeypatch.setattr(sledgehammer_cli.sys, "version_info", version)
         return sledgehammer_cli._setup_python()
@@ -34,10 +35,9 @@ def test_otherwise_one_on_path_that_needs_no_compiler_comes_first(on, tmp_path, 
     assert on(version, *others) == str(tmp_path / "bin" / used)
 
 
-def test_the_python_that_the_venv_was_made_from_will_do_when_path_has_none(on, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(sledgehammer_cli, "REPO", str(tmp_path))
-    fake_postgres.executable(tmp_path / ".venv" / "bin" / "python3.12", "#!/bin/sh\n")
-    assert on((3, 14, 0), "python3.9") == str(tmp_path / ".venv" / "bin" / "python3.12")
+def test_the_python_that_the_venv_was_made_from_will_do_when_path_has_none(on, tmp_path) -> None:
+    python = fake_postgres.executable(tmp_path / "checkout" / ".venv" / "bin" / "python3.12", "#!/bin/sh\n")
+    assert on((3, 14, 0), "python3.9") == str(python)
 
 
 def test_with_no_supported_python_it_says_which_ones_are(on) -> None:
