@@ -12,7 +12,7 @@ unset _sledge_src
 export PATH="$HOME/pg_local/usr/bin:$HOME/.local/bin:$PATH"
 
 if [ ! -f "$_sledge_repo/.venv/bin/activate" ]; then
-    echo "[sledge] no venv at $_sledge_repo/.venv; run scripts/uv_setup.sh" >&2
+    echo "[sledge] no venv at $_sledge_repo/.venv; run 'sledgehammer setup', or scripts/uv_setup.sh to use uv" >&2
     unset _sledge_repo
     return 1
 fi

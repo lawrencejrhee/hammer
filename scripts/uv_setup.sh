@@ -14,6 +14,10 @@
 # Knobs (either profile)
 #   SLEDGE_NO_PLUGINS=1   skip the sibling hammer-*-plugin install loop
 #   PYVER=3.11            python minor version the venv is built with
+#   SLEDGE_SETUP_PYTHON=/path/to/python   build the venv with that python and pip, so neither uv nor a
+#                         compiler is needed ('sledgehammer setup' sets it)
+#   SLEDGE_SETUP_FROM=/path/to/python     also install the hammer plugins which that python has ('sledgehammer
+#                         setup' names the one it was typed with); empty for the python of the setup before
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,6 +26,15 @@ cd "$REPO"
 _path_before_cleanup="${PATH:-}"
 
 _lab="${SLEDGE_LAB:-}"
+_py="${SLEDGE_SETUP_PYTHON:-}"
+_from="${SLEDGE_SETUP_FROM-$_py}"
+if [ -n "$_py" ]; then
+    # pip counts a package that PYTHONPATH reaches as installed, and the PIP_ ones would install outside the venv.
+    unset PYTHONPATH PYTHONHOME PIP_PREFIX PIP_TARGET PIP_ROOT
+    export PIP_USER=0
+    # pip makes an ordinary failure of a Ctrl-C, and some steps below go on after one.
+    trap 'exit 130' INT
+fi
 # The caller's PATH and conda, kept before the cleanup below so the link step can spot other sledgehammer copies.
 _caller_path="${PATH:-}"
 _caller_conda_exe="${CONDA_EXE:-}"
@@ -93,13 +106,42 @@ PYVER="${PYVER:-3.11}"
 SLANG_VERSION="${SLANG_VERSION:-11.0}"
 
 step() { printf '\n=== %s ===\n' "$1"; }
+_pip() { "$REPO/.venv/bin/python" -m pip --disable-pip-version-check "$@"; }
+_install() { if [ -n "$_py" ]; then _pip install "$@"; else uv pip install "$@"; fi; }
+# Debian's python has no ensurepip and a venv that uv made has no pip, so the pip of one of these Pythons fetches one.
+_fetch_pip() {
+    local wheels rc=1 from="$_py"; wheels="$(mktemp -d)"
+    "$from" -m pip --version >/dev/null 2>&1 || from="${_from:-python3}"
+    "$from" -m pip download -q --no-deps -d "$wheels" pip \
+        && .venv/bin/python "$(echo "$wheels"/pip-*.whl)/pip" install -q "$wheels"/pip-*.whl && rc=0
+    rm -rf "$wheels"
+    return "$rc"
+}
+_imports() { "$1" -c "import $2" >/dev/null 2>&1; }
+# "<name> <version> <its folder, if it was installed from one>" for each Hammer plugin that a python has, pip --user
+# ones too. The first of a name is the one that the python uses.
+_plugins_of() {
+    "$1" -c '
+import importlib.metadata, json, re, urllib.parse
+seen = set()
+for dist in importlib.metadata.distributions():
+    name = re.sub("[-_.]+", "-", dist.metadata["Name"] or "").lower()
+    if re.match("hammer-.*plugins?$", name) and name not in seen:
+        seen.add(name)
+        url = urllib.parse.urlsplit(json.loads(dist.read_text("direct_url.json") or "{}").get("url", ""))
+        print(name, dist.version, urllib.parse.unquote(url.path) if url.scheme == "file" else "")
+' 2>/dev/null || true
+}
+# The file of the hammer.vlsi that a python imports.
+_hammer_of() { "$1" -I -c 'import importlib.util as u; print(u.find_spec("hammer.vlsi").origin)' 2>/dev/null; }
 
 if [ -n "$_lab" ]; then
     echo "profile: lab (SLEDGE_LAB=1): Hammer only, no Airflow / Postgres"
 fi
 
 # A checkout's first setup makes the lite stack its default; checkouts set up before keep the full one.
-if [ -z "$_lab" ] && [ ! -e .venv ] && [ ! -e .sledgehammer ]; then
+# With pip, the .venv can be there before the first setup.
+if [ -z "$_lab" ] && [ ! -e ".venv${_py:+/bin/airflow}" ] && [ ! -e .sledgehammer ]; then
     mkdir -p .sledgehammer
     chmod 700 .sledgehammer
     printf '%s\n' "# sledgehammer starts the lite stack; set SLEDGE_LITE=0 here, or run 'sledgehammer full', for the full one." \
@@ -108,10 +150,12 @@ if [ -z "$_lab" ] && [ ! -e .venv ] && [ ! -e .sledgehammer ]; then
     echo "for a small VM); 'sledgehammer full' starts the full one. The default is in .sledgehammer/launch.env."
 fi
 
+if [ -z "$_py" ]; then
 step "uv"
 command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 uv --version
+fi
 
 step "slang $SLANG_VERSION (RTL fingerprint)"
 # hammer/vlsi/rtl_check.py shells out to this to fingerprint RTL: it hashes
@@ -137,8 +181,13 @@ else
         echo "         files and warns: comment and whitespace edits count as RTL changes."
     else
         mkdir -p "$REPO/tools/slang"
-        curl -fsSL -o "$REPO/tools/slang/$_slang_asset" \
-            "https://github.com/MikePopoloski/slang/releases/download/v${SLANG_VERSION}/${_slang_asset}"
+        _slang_url="https://github.com/MikePopoloski/slang/releases/download/v${SLANG_VERSION}/${_slang_asset}"
+        if [ -n "$_py" ] && ! command -v curl >/dev/null 2>&1; then
+            "$_py" -c 'import sys, urllib.request; urllib.request.urlretrieve(*sys.argv[1:])' \
+                "$_slang_url" "$REPO/tools/slang/$_slang_asset"
+        else
+            curl -fsSL -o "$REPO/tools/slang/$_slang_asset" "$_slang_url"
+        fi
         tar xzf "$REPO/tools/slang/$_slang_asset" -C "$REPO/tools/slang"
         rm -f "$REPO/tools/slang/$_slang_asset"
         chmod +x "$REPO/tools/slang/slang"
@@ -146,7 +195,7 @@ else
     fi
 fi
 
-if [ -z "$_lab" ]; then
+if [ -z "$_lab$_py" ]; then
 step "pg_config (psycopg2 builds from source)"
 if [ ! -x "$PG_LOCAL/usr/bin/pg_config" ]; then
     tmp="$(mktemp -d)"
@@ -161,28 +210,87 @@ if [ ! -x "$PG_LOCAL/usr/bin/pg_config" ]; then
 fi
 export PATH="$PG_LOCAL/usr/bin:$PATH"
 pg_config --version
+fi
 
 # The lab image ships libnsl system-wide (it is a Cadence runtime dependency
 # the VM template installs), so this private copy is only for machines where
 # you cannot dnf install.
+if [ -z "$_lab" ] \
+   && { [ -z "$_py" ] || { command -v dnf >/dev/null 2>&1 && [ ! -e /usr/lib64/libnsl.so.1 ]; }; }; then
 step "libnsl (Cadence tools on RHEL 9)"
 if [ ! -f "$LIBNSL_LOCAL/usr/lib64/libnsl.so.1" ]; then
     tmp="$(mktemp -d)"
-    ( cd "$tmp"
-      dnf download libnsl
-      mkdir -p "$LIBNSL_LOCAL"
-      rpm2cpio libnsl-*x86_64.rpm | ( cd "$LIBNSL_LOCAL" && cpio -idmv ) )
+    ( cd "$tmp" && dnf download libnsl && mkdir -p "$LIBNSL_LOCAL" \
+      && rpm2cpio libnsl-*x86_64.rpm | ( cd "$LIBNSL_LOCAL" && cpio -idmv ) ) \
+        || { _rc=$?; [ -n "$_py" ] || exit "$_rc"; }
     rm -rf "$tmp"
 fi
-ls "$LIBNSL_LOCAL/usr/lib64/libnsl.so.1"
+if [ -n "$_py" ] && [ ! -e "$LIBNSL_LOCAL/usr/lib64/libnsl.so.1" ]; then
+    echo "  not installed. Only Cadence tools need it; an administrator can add it with: dnf install libnsl"
+else
+    ls "$LIBNSL_LOCAL/usr/lib64/libnsl.so.1"
+fi
+fi
 
+if [ -z "$_lab$_py" ]; then
 step "persist PATH in ~/.bashrc"
 grep -q 'pg_local/usr/bin' "$HOME/.bashrc" 2>/dev/null || \
     printf '\nexport PATH="$HOME/.local/bin:$HOME/pg_local/usr/bin:$PATH"\n' >> "$HOME/.bashrc"
 fi   # end of the default-profile-only prerequisites
 
 step "virtual environment + dependencies"
-if [ -n "$_lab" ]; then
+if [ -n "$_py" ]; then
+    # Your plugins are in the Python that setup is typed with or, when no environment is active in this shell or the one
+    # that is has no plugins, in the Python of the setup before.
+    _before="$(cat .venv/plugins-from 2>/dev/null || true)"
+    if [ -z "$_from" ] || { [ -z "$(_plugins_of "$_from")" ] && [ -n "$(_plugins_of "$_before")" ]; }; then
+        _from="$_before"
+    fi
+    if [ -x .venv/bin/python ]; then
+        _why=""
+        .venv/bin/python -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 13))' \
+            || _why="has $(.venv/bin/python -V 2>&1), which Airflow $AIRFLOW_VERSION does not run on"
+        [ "$(. .venv/bin/activate 2>/dev/null && echo "$VIRTUAL_ENV")" -ef .venv ] \
+            || _why="was made for another folder, or not with python -m venv"
+        if [ -n "$_why" ]; then
+            echo "ERROR: $REPO/.venv $_why." >&2
+            echo "       Delete it. Then, in a Python environment outside it, run:" >&2
+            echo "       pip install -e $REPO && sledgehammer setup" >&2
+            exit 1
+        fi
+    else
+        # venv takes no link as its folder, such as one to a bigger disk, and --clear empties the folder.
+        _dir="$REPO/.venv" _clear=""
+        if [ -L .venv ] && ! _dir="$(cd .venv 2>/dev/null && pwd -P)"; then
+            echo "ERROR: $REPO/.venv is a link to $(readlink .venv), which is not a folder." >&2
+            exit 1
+        fi
+        if [ -e "$_dir/pyvenv.cfg" ]; then
+            _clear=--clear
+        elif [ -n "$(ls -A "$_dir" 2>/dev/null)" ]; then
+            echo "ERROR: $_dir has files in it but no Python environment, so setup leaves it alone." >&2
+            echo "       Make .venv an empty folder, or a link to one, then run setup again." >&2
+            exit 1
+        fi
+        # One that was cut short here, or was half emptied, would look finished to the next setup.
+        trap 'find "${_dir:?}" -mindepth 1 -delete; exit 130' HUP INT TERM
+        "$_py" -m venv $_clear "$_dir" >/dev/null 2>&1 || "$_py" -m venv $_clear --without-pip "$_dir"
+        trap - HUP TERM
+        trap 'exit 130' INT
+    fi
+    [ -z "$_from" ] || echo "$_from" > .venv/plugins-from
+    _pip --version >/dev/null 2>&1 || .venv/bin/python -m ensurepip >/dev/null 2>&1 || _fetch_pip \
+        || uv pip install --python "$REPO/.venv/bin/python" pip \
+        || { echo "ERROR: $REPO/.venv has no pip, and $_py could not fetch one. Give that Python pip" >&2
+             echo "       (python3-venv on Debian and Ubuntu), then run setup again." >&2
+             exit 1; }
+    _pip install -e .
+    # ASAP7 needs gdstk or gdspy. gdspy has to be compiled, so .venv gets gdstk when your Python has either.
+    if ! _imports .venv/bin/python gdstk && { _imports "$_from" gdstk || _imports "$_from" gdspy; }; then
+        _pip install -e ".[asap7-gdstk]" \
+            || echo "  WARNING: .venv did not get gdstk, without which sledgehammer makes no DAG for an ASAP7 design."
+    fi
+elif [ -n "$_lab" ]; then
     # home is NFS and the venv lives on the local /scratch disk. uv's cache
     # defaults to ~/.cache/uv (the NFS home), so hardlinking cache -> venv
     # crosses filesystems, fails, and warns "Failed to hardlink ... degraded
@@ -220,6 +328,14 @@ step "airflow $AIRFLOW_VERSION"
 source .venv/bin/activate
 PYTHON_VERSION="$(python3 -c 'import sys;print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 CONSTRAINT="https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
+if [ -n "$_py" ]; then
+_pip install "apache-airflow==${AIRFLOW_VERSION}" "asyncpg>=0.30.0,<1" \
+    "apache-airflow-providers-edge3==${EDGE3_VERSION}" --constraint "$CONSTRAINT"
+# A pip that was stopped after the files of this package and before its command counts it as installed.
+[ -x .venv/bin/airflow ] || _pip install --force-reinstall --no-deps "apache-airflow-core==${AIRFLOW_VERSION}"
+# The wheel brings its own libpq, so it needs no compiler or pg_config.
+python3 -c "import psycopg2" 2>/dev/null || _pip install "psycopg2-binary>=2.9.11,<3" --constraint "$CONSTRAINT"
+else
 uv pip uninstall myst-parser mdit-py-plugins markdown-it-py >/dev/null 2>&1 || true
 # Airflow 3 also opens an asyncpg engine on a Postgres metadata DB.
 uv pip install "apache-airflow==${AIRFLOW_VERSION}" "asyncpg>=0.30.0,<1" --constraint "$CONSTRAINT"
@@ -230,6 +346,7 @@ uv pip install "apache-airflow-providers-edge3==${EDGE3_VERSION}" --constraint "
 # does need it, and needs it built here rather than as a wheel, so that the
 # libraries sanitized above are the ones baked into it.
 uv pip install "psycopg2==2.9.11" --no-binary psycopg2 --reinstall
+fi
 AIRFLOW_HOME="$(mktemp -d)" airflow version
 
 step "verify the compiled build is clean (no foreign library baked in)"
@@ -270,6 +387,8 @@ _seen=""
 IFS=: read -ra _dirs <<< "$_caller_path${_caller_conda_exe:+:$(dirname "$_caller_conda_exe")}"
 for _d in "${_dirs[@]}"; do
     [ -n "$_d" ] && [ -f "$_d/sledgehammer" ] && [ -x "$_d/sledgehammer" ] || continue
+    # A copy installed from this checkout hands over to its venv.
+    [ -n "$_py" ] && [ "$(_hammer_of "$_d/python")" -ef hammer/vlsi/__init__.py ] && continue
     _r="$(readlink -f "$_d/sledgehammer")"
     case " $_seen " in *" $_r "*) continue ;; esac
     _seen="$_seen $_r"
@@ -292,16 +411,45 @@ step "hammer plugins (editable, any that sit next to this checkout)"
 # install any that are present so a chipyard integration is ready without a
 # manual pip step. A standalone hammer clone simply finds none. Skip with
 # SLEDGE_NO_PLUGINS=1.
+_installed="|"
+_install_plugin() {
+    # One that is next to this checkout can be in your Python too.
+    local folder; folder="$(cd "$1" && pwd -P)"
+    case "$_installed" in *"|$folder|"*) return 0 ;; esac
+    _installed="$_installed$folder|"
+    echo "  installing $(basename "$1")${2:+, which $2 has}"
+    _install -e "$1"
+}
 if [ -z "${SLEDGE_NO_PLUGINS:-}" ]; then
     shopt -s nullglob
     _found_plugin=0
     for _plug in "$(dirname "$REPO")"/hammer-*-plugin*; do
         [ -f "$_plug/pyproject.toml" ] || [ -f "$_plug/setup.py" ] || continue
-        echo "  installing $(basename "$_plug")"
-        uv pip install -e "$_plug"
+        _install_plugin "$_plug"
         _found_plugin=1
     done
     shopt -u nullglob
+    if [ -n "$_py" ]; then
+        # sledgehammer runs the stages in .venv, so your plugins go there too.
+        _have="$(_plugins_of .venv/bin/python)"
+        while read -r _name _version _plug; do
+            [ -n "$_name" ] || continue
+            _line="$(grep "^$_name " <<< "$_have" || true)"
+            read -r _ _old _old_plug <<< "$_line"
+            if [ -f "$_plug/pyproject.toml" ] || [ -f "$_plug/setup.py" ]; then
+                # The same folder is installed again too, for what the plugin has come to require.
+                [ -z "$_old_plug" ] || [ "$_old_plug" -ef "$_plug" ] || echo "  .venv had $_name from $_old_plug"
+                _install_plugin "$_plug" "$_from" </dev/null
+            elif [ "$_version" != "$_old" ]; then
+                echo "  WARNING: $_from has $_name $_version;"
+                echo "           .venv, where sledgehammer runs the stages, has ${_old:-none of it}."
+                echo "           Install that one there as well, with: $REPO/.venv/bin/python -m pip install ..."
+            else
+                continue
+            fi
+            _found_plugin=1
+        done <<< "$(_plugins_of "$_from")"
+    fi
     [ "$_found_plugin" = 0 ] && echo "  none found next to $(dirname "$REPO") (standalone checkout; nothing to do)"
 else
     echo "  skipped (SLEDGE_NO_PLUGINS set)"
@@ -345,8 +493,8 @@ elif [ ! -t 0 ]; then
     echo "  no tty, skipping. Create one later: ./scripts/sledge-local-postgres.sh"
 else
     read -rp "  set up a local Postgres for SledgeHammer now? [Y/n]: " DO_LOCAL_PG
-    case "${DO_LOCAL_PG,,}" in
-        n|no)
+    case "$DO_LOCAL_PG" in
+        [nN]|[nN][oO])
             echo "  skipped. Create one later: sledgehammer postgres use local"
             ;;
         *)
@@ -376,11 +524,11 @@ elif [ ! -t 0 ]; then
     echo "  create them later: ./scripts/sledge-secrets-create.sh"
 else
     read -rp "  set up Postgres secrets now? [Y/n]: " DO_SECRETS
-    if [ "${DO_SECRETS,,}" = "n" ]; then
+    if [[ "$DO_SECRETS" == [nN] || "$DO_SECRETS" == [nN][oO] ]]; then
         echo "  skipped. Airflow won't start until these exist."
         echo "  create them later: ./scripts/sledge-secrets-create.sh"
     else
-        "$REPO/scripts/sledge-secrets-create.sh"
+        PATH="$PATH:$_path_before_cleanup" "$REPO/scripts/sledge-secrets-create.sh"
         if [ -n "$_local_pg" ]; then
             # postgres.env beside the secrets is where studio and hammer-vlsi outside Airflow find this Postgres.
             SLEDGE_SECRETS_FILE="$SECRETS_FILE" "$REPO/.venv/bin/python" -I -c \
@@ -404,6 +552,23 @@ Check it works with:
     hammer-vlsi -h
 If it prints "hammer-shell does not appear to be on the path" instead of its
 usage, PATH is wrong: open a new shell or run the export above.
+EOF
+elif [ -n "$_py" ]; then
+if [ -f "$SECRETS_FILE" ]; then
+    echo "Setup complete. Start the stack from any directory with:"
+else
+    echo "Airflow is installed but has no database yet. Make your own Postgres with"
+    echo "'sledgehammer postgres use local', or name one you have with 'sledgehammer"
+    echo "postgres configure'. Then start the stack from any directory with:"
+fi
+cat <<EOF
+    sledgehammer
+(first launch runs the DB migrations automatically.) Register a design's DAG
+once with 'sledgehammer buildfile' from its vlsi directory, then run flows there
+with 'sledgehammer syn', 'sledgehammer par', ..., or from anywhere with
+'sledgehammer syn -t <design>'.
+In a shell without this Python environment, the same command is
+$HOME/.local/bin/sledgehammer.
 EOF
 else
 cat <<EOF

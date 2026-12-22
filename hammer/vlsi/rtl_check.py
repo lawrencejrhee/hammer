@@ -27,7 +27,7 @@ SLANG_VERSION = "11.0"
 
 #  Appended to every SlangNotFound message.
 _INSTALL_HINT = (
-    f"Install it with scripts/uv_setup.sh (it fetches slang {SLANG_VERSION} into "
+    f"Install it with sledgehammer setup or scripts/uv_setup.sh (both fetch slang {SLANG_VERSION} into "
     f"tools/slang/slang), or set $SLANG_BIN to a slang {SLANG_VERSION} binary."
 )
 

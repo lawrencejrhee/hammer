@@ -1,13 +1,15 @@
 """sledgehammer: the branded launcher + CLI for the SledgeHammer Airflow stack.
 
 Running ``sledgehammer`` with no arguments brings the stack up through the
-standalone launcher. A checkout's first ``scripts/uv_setup.sh`` makes the lite
-stack its default; checkouts set up before that start the full stack. The UI
-has one login, you, with the password in .sledgehammer/airflow-ui-password.json.
+standalone launcher. A checkout's first setup makes the lite stack its default;
+checkouts set up before that start the full stack. The UI has one login, you,
+with the password in .sledgehammer/airflow-ui-password.json.
 Any other arguments pass straight through to the Airflow CLI, with the database
 secrets and AIRFLOW_HOME loaded first, so commands like ``sledgehammer db
 migrate`` work without exporting anything by hand.
 
+  sledgehammer setup           after pip install -e: install Airflow and the rest of the stack with
+                               pip into this checkout's .venv, then offer a local Postgres
   sledgehammer                 launch this checkout's default stack
   sledgehammer standalone      same as above
   sledgehammer lite            scheduler, dag-processor and api-server, sized for a small VM
@@ -138,10 +140,17 @@ def _delegate_to_checkout_venv() -> None:
         print(f"[sledgehammer] could not hand off to {exe} ({e}); running this copy instead.", file=sys.stderr)
 
 
+def _before_setup() -> str:
+    """A line for a message that would send someone past setup, or nothing once this copy has its Airflow."""
+    return "" if os.path.isfile(_venv_bin("airflow")) else \
+        "\n  Every run needs Airflow, which this copy does not have yet. Before that, run: sledgehammer setup"
+
+
 def _no_airflow_exit() -> NoReturn:
     sys.exit(f"[sledgehammer] there is no airflow next to this copy's python ({sys.executable}),\n"
-             f"  which belongs to {REPO}. Another sledgehammer on PATH may be shadowing the one\n"
-             f"  setup installed; check with: type -a sledgehammer")
+             f"  which belongs to {REPO}. If that checkout is not set up yet, run: sledgehammer setup\n"
+             f"  If it is, another sledgehammer on PATH may be shadowing the one setup installed;\n"
+             f"  check with: type -a sledgehammer")
 
 
 def _note_foreign_airflow_home() -> None:
@@ -341,6 +350,61 @@ def _parse_target(word):
     return None
 
 
+# The Pythons that the Airflow scripts/uv_setup.sh pins runs on, the preferred one first; 3.13 has to compile numpy.
+_SETUP_PYTHONS = ("3.11", "3.12", "3.10", "3.13")
+
+
+def _setup_python() -> str:
+    """This Python when Airflow runs on it, else the first in this checkout's .venv or on PATH that it runs on."""
+    import shutil
+    version = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    if version in _SETUP_PYTHONS:
+        return os.path.abspath(sys.executable)
+    places = os.path.join(REPO, ".venv", "bin") + os.pathsep + os.environ.get("PATH", os.defpath)
+    for name in _SETUP_PYTHONS:
+        found = shutil.which(f"python{name}", path=places)
+        if found:
+            return found
+    sys.exit(f"[sledgehammer] Airflow needs Python 3.10 to 3.13. This is Python {version}, and PATH has no other.\n"
+             f"  Install one, for example with: conda create -n sledgehammer python=3.11\n"
+             f"  then in that environment run: pip install -e {REPO} && sledgehammer setup")
+
+
+def _typed_with() -> str:
+    """The Python outside .venv that setup is typed with, or empty when there is none."""
+    import shutil
+    own = os.path.realpath(os.path.join(REPO, ".venv", "bin"))
+    # The link that setup made runs in .venv, so then it is the Python of the environment that is active, if any.
+    active = os.environ.get("VIRTUAL_ENV") or os.environ.get("CONDA_DEFAULT_ENV", "base") != "base"
+    for python in (os.path.abspath(sys.executable), shutil.which("python3") if active else None):
+        if python and os.path.realpath(os.path.dirname(python)) != own:
+            return python
+    return ""
+
+
+def _cmd_setup(args) -> int:
+    """Install Airflow and the rest of the stack into this checkout's .venv with pip (scripts/uv_setup.sh)."""
+    if args:
+        sys.exit("usage: sledgehammer setup   (no arguments; it asks before it makes a database)")
+    script = os.path.join(REPO, "scripts", "uv_setup.sh")
+    if not os.path.isfile(script):
+        sys.exit(f"[sledgehammer] setup needs a clone of the repository, and this copy is installed in {REPO}.\n"
+                 f"  Clone it, run pip install -e on the clone, then run sledgehammer setup again.")
+    clone, launcher = os.path.realpath(os.getcwd()), os.path.join("scripts", os.path.basename(LAUNCHER))
+    while clone != os.path.dirname(clone) and not os.path.isfile(os.path.join(clone, launcher)):
+        clone = os.path.dirname(clone)
+    if clone != os.path.dirname(clone) and clone != os.path.realpath(REPO):
+        sys.exit(f"[sledgehammer] this copy belongs to {REPO}, not to the clone you are in.\n"
+                 f"  To set that one up, run: pip install -e {clone} && sledgehammer setup")
+    python = _setup_python()
+    if os.environ.get("SLEDGE_DRYRUN"):
+        print(f"[dryrun] setup  SLEDGE_SETUP_PYTHON={python}  ->  bash {script}")
+        return 0
+    print(f"[sledgehammer] setting up {REPO} with pip and {python}", flush=True)
+    os.execvpe("bash", ["bash", script],
+               dict(os.environ, SLEDGE_SETUP_PYTHON=python, SLEDGE_SETUP_FROM=_typed_with()))
+
+
 def _airflow_upgrade_note():
     """The note for a venv whose Airflow is older than the one scripts/uv_setup.sh installs, else None."""
     import importlib.metadata
@@ -358,7 +422,8 @@ def _airflow_upgrade_note():
 
     if parts(installed) >= parts(pinned):
         return None
-    setup = shlex.quote(os.path.join(REPO, "scripts", "uv_setup.sh"))
+    by_uv = (importlib.metadata.distribution("apache-airflow").read_text("INSTALLER") or "").strip() == "uv"
+    setup = shlex.quote(os.path.join(REPO, "scripts", "uv_setup.sh")) if by_uv else "sledgehammer setup"
     return (f"[sledgehammer] this checkout uses Airflow {pinned}, but your venv has {installed}.\n"
             f"  Stop sledgehammer (Ctrl-C), run {setup}, then start sledgehammer again.")
 
@@ -532,7 +597,7 @@ def _no_dag_exit(design, dag_file, dags_src):
         f"  looked for: {dag_file}\n"
         f"  (dags folder from {dags_src})\n"
         f"  Generate it first:\n"
-        f"      cd <vlsi dir> && sledgehammer buildfile")
+        f"      cd <vlsi dir> && sledgehammer buildfile{_before_setup()}")
 
 
 # Same name as hammer.vlsi.run_liveness.RUN_LOCK_NAME; importing that would load all of hammer.vlsi.
@@ -586,7 +651,7 @@ def _find_build(obj_dir_arg, top, user, dags_folder, dags_src):
             sys.exit("[sledgehammer] could not work out obj_dir. Pass "
                      "--obj_dir, or -t <top> for a DAG that is already "
                      "registered, or run from the vlsi directory.\n"
-                     "  No DAG yet? Generate it first: cd <vlsi dir> && sledgehammer buildfile")
+                     f"  No DAG yet? Generate it first: cd <vlsi dir> && sledgehammer buildfile{_before_setup()}")
         obj_dir = os.path.abspath(obj_dir)
     if not obj_dir_arg:
         print(f"[sledgehammer] obj_dir from {src}: {obj_dir}")
@@ -842,6 +907,12 @@ def _cmd_buildfile(args) -> int:
     before = cwd_dags()
     rc = subprocess.run(cmd, env=env).returncode
     if rc != 0:
+        import importlib.util
+        pip = f"{sys.executable} -m pip install" if importlib.util.find_spec("pip") else \
+            f"uv pip install --python {sys.executable}"
+        print(f"[sledgehammer] make failed, on the Python in {env['VIRTUAL_ENV']}. If that lacks a plugin which you\n"
+              f"  installed in your own environment, run sledgehammer setup there again, or install it with:\n"
+              f"  {pip} -e <the plugin's folder>", file=sys.stderr)
         return rc
     after = cwd_dags()
     built = sorted(d for d, (_, stamp) in after.items() if before.get(d, (None, None))[1] != stamp)
@@ -857,7 +928,7 @@ def _cmd_buildfile(args) -> int:
         return 0
     for design in built:
         print(f"[sledgehammer] registered sledgehammer_{design}_{user} (obj_dir {after[design][0]})")
-    print("[sledgehammer] next: sledgehammer syn" + ("" if len(after) == 1 else f" -t {built[0]}"))
+    print("[sledgehammer] next: sledgehammer syn" + ("" if len(after) == 1 else f" -t {built[0]}") + _before_setup())
     return 0
 
 
@@ -899,13 +970,18 @@ def _cmd_status(args, list_only=False) -> int:
 
 
 def main() -> int:
-    _delegate_to_checkout_venv()
+    # setup makes or repairs the venv of the checkout that this copy belongs to, so it cannot run from there.
+    if sys.argv[1:2] != ["setup"]:
+        _delegate_to_checkout_venv()
     args = sys.argv[1:]
     sub = args[0] if args else ""
 
     if sub == "postgres":
         from hammer.shell import sledgehammer_postgres
         return sledgehammer_postgres.main(args[1:])
+
+    if sub == "setup":
+        return _cmd_setup(args[1:])
 
     # Flow commands compose with an existing stack (stack_env, iris-db, ...):
     # respect AIRFLOW_HOME when the caller set one, default to the checkout.
@@ -977,6 +1053,10 @@ def main() -> int:
                   f"SLEDGE_LITE={os.environ.get('SLEDGE_LITE', '(checkout default)')} "
                   f"AIRFLOW_HOME={os.environ['AIRFLOW_HOME']}  ->  {' '.join(cmd)}")
             return 0
+        python, airflow = (os.path.join(REPO, ".venv", "bin", name) for name in ("python", "airflow"))
+        if os.path.lexists(python) and not (os.path.isfile(python) and os.path.isfile(airflow)):
+            sys.exit(f"[sledgehammer] {REPO}/.venv is not complete: setup stopped early, or the Python it was made\n"
+                     f"  from is gone. Run sledgehammer setup again, or scripts/uv_setup.sh if you use uv.")
         os.execvp("bash", cmd)
 
     # Otherwise pass straight through to the airflow CLI, secrets loaded first.

@@ -755,7 +755,7 @@ class CLIDriver:
                             "synthesis.inputs.include_dirs with a suffix in "
                             f"{', '.join(fingerprints.RTL_INCLUDE_SUFFIXES)}, outside the build dir, "
                             "the tech cache and any *-rundir directory. Install slang "
-                            f"{rtl_check.SLANG_VERSION} with scripts/uv_setup.sh or set $SLANG_BIN "
+                            f"{rtl_check.SLANG_VERSION} with sledgehammer setup or set $SLANG_BIN "
                             "to restore the elaborated-design fingerprint.")
                     driver.database.set_setting("vlsi.rtl_fingerprint_sha256", overall_sha256)
             except FileNotFoundError as e:

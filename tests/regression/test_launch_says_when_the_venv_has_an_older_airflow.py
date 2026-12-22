@@ -1,6 +1,7 @@
 import importlib.metadata
 import os
 import shlex
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,9 +25,13 @@ def _launch(tmp_path, monkeypatch, capsys, installed):
     return capsys.readouterr().out
 
 
-def test_an_older_airflow_is_named_with_the_command_that_upgrades_it(tmp_path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("installer", ["uv", "pip"])
+def test_an_older_airflow_is_named_with_the_command_that_upgrades_it(tmp_path, monkeypatch, capsys, installer) -> None:
+    monkeypatch.setattr(importlib.metadata, "distribution",
+                        lambda name: SimpleNamespace(read_text=lambda file: {"INSTALLER": f"{installer}\n"}[file]))
     out = _launch(tmp_path, monkeypatch, capsys, "3.1.0")
-    setup = shlex.quote(os.path.join(sledgehammer_cli.REPO, "scripts", "uv_setup.sh"))
+    setup = shlex.quote(os.path.join(sledgehammer_cli.REPO, "scripts", "uv_setup.sh")) if installer == "uv" \
+        else "sledgehammer setup"
     assert out.startswith("[sledgehammer] this checkout uses Airflow 3.1.8, but your venv has 3.1.0.\n"
                           f"  Stop sledgehammer (Ctrl-C), run {setup}, then start sledgehammer again.\n")
     assert "[dryrun] launch" in out

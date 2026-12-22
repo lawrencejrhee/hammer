@@ -17,6 +17,16 @@ if [ -f "$SECRETS_FILE" ]; then
     echo "already present: $SECRETS_FILE (delete it first to recreate)"
     exit 0
 fi
+command -v gpg >/dev/null 2>&1 || {
+    echo "ERROR: gpg, which encrypts the secrets, is not installed. Install it (gnupg on Debian, Ubuntu and" >&2
+    echo "       macOS, gnupg2 on RHEL), then run this again." >&2
+    exit 1
+}
+"$PY" -c 'import cryptography' 2>/dev/null || {
+    echo "ERROR: $PY has no cryptography package, which makes Airflow's keys." >&2
+    echo "       It comes with Airflow, so run this first: sledgehammer setup" >&2
+    exit 1
+}
 mkdir -p -m 700 "$SECRETS_DIR"
 [ ! "$SECRETS_DIR" -ef "$REPO/.sledgehammer" ] || chmod 700 "$SECRETS_DIR"
 [ -w "$SECRETS_DIR" ] && [ -x "$SECRETS_DIR" ] || { echo "cannot write to $SECRETS_DIR" >&2; exit 1; }
@@ -31,6 +41,7 @@ ask() {
         printf -v "$1" '%s' "${reply:-$3}"
     fi
 }
+USER="${USER:-$(id -un)}"
 ask PG_USER "Postgres user" "$USER"
 ask PG_DB "Postgres db" "airflow_$USER"
 ask PG_HOST "Postgres host" localhost

@@ -26,14 +26,14 @@ def tools(tmp_path_factory):
     return fake_postgres.system_tools(tmp_path_factory.mktemp("tools"))
 
 
-def _install(tmp_path, tools, extra_path=(), answers=None):
+def _install(tmp_path, tools, extra_path=(), answers=None, gpg="bin"):
     log = tmp_path / "calls.log"
     scripts = [n for n in sorted(os.listdir(fake_postgres.REPO / "scripts"))
                if os.path.isfile(fake_postgres.REPO / "scripts" / n)]
     checkout = fake_postgres.checkout(tmp_path / "checkout", *scripts, venv=True, log=log)
     for rel, text in STUBS.items():
         fake_postgres.executable(tmp_path / rel, text)
-    fake_postgres.executable(tmp_path / "bin" / "gpg", fake_postgres.GPG)
+    fake_postgres.executable(tmp_path / gpg / "gpg", fake_postgres.GPG)
     (checkout / ".venv" / "bin" / "activate").write_text(f'export PATH="{checkout}/.venv/bin:$PATH"\n')
     home = tmp_path / "home"
     (home / "libnsl_local" / "usr" / "lib64").mkdir(parents=True)
@@ -106,6 +106,20 @@ def test_no_leaves_the_secrets_prompts_as_they_were(tmp_path, tools) -> None:
     assert fake_postgres.calls(log, "initdb") == []
     assert written["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"] == \
         "postgresql+psycopg2://alice:pw@localhost:5544/airflow_alice"
+
+
+@pytest.mark.parametrize("no", ["n", "N", "no", "No"])
+def test_no_to_both_questions_makes_neither(tmp_path, tools, no) -> None:
+    out, written, log, root = _install(tmp_path, tools, answers=f"{no}\n{no}\n\n\n\n\npw\npw\n")
+    assert "skipped. Create one later" in out and "skipped. Airflow won't start until these exist." in out
+    assert written == {} and fake_postgres.calls(log, "initdb") == []
+
+
+def test_a_gpg_that_the_cleanup_took_off_path_encrypts_the_secrets(tmp_path, tools) -> None:
+    pg_bin = fake_postgres.postgres(tmp_path / "pgbin", tmp_path / "calls.log")
+    out, written, log, root = _install(tmp_path, tools, extra_path=(pg_bin, str(tmp_path / "miniforge3" / "bin")),
+                                       answers="\n\n", gpg="miniforge3/bin")
+    assert "neutralized for a clean build" in out and written["SLEDGE_PG_DIR"] == str(root)
 
 
 def test_a_failed_local_setup_falls_back_to_the_secrets_prompts(tmp_path, tools) -> None:

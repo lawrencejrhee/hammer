@@ -33,6 +33,7 @@ Airflow. DAG run history and cached results stay on the old server. With
 SLEDGE_DRYRUN=1, use local, configure and cache stop after showing what
 would change, so nothing is changed or started.
 """
+import contextlib
 import getpass
 import os
 import re
@@ -690,6 +691,9 @@ def _apply(session: _Session, new: Target, password: str, password_file: Optiona
         print(f"Rewrote {session.secrets_file} (the previous one is {session.secrets_file}.prev).")
     elif rewrite and not _create_secrets(session, new, password, password_file, pg_dir):
         _err(f"could not create {session.secrets_file}; postgres.env is unchanged")
+        # An empty folder would count as an earlier setup, which starts the full stack.
+        with contextlib.suppress(OSError):
+            os.rmdir(os.path.dirname(session.secrets_file))
         return 1
     try:
         _write_target(session.target_file, _target_values(new, pg_dir))
