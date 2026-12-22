@@ -65,6 +65,15 @@ def test_explicit_driver(tmp_path, monkeypatch) -> None:
     assert f'HAMMER_EXEC = "{os.path.realpath(mine)}"' in dag
 
 
+def test_a_plugin_that_this_python_lacks_is_named_with_what_to_do(tmp_path, monkeypatch, capsys) -> None:
+    repo = _repo(tmp_path)
+    (repo / "e2e" / "configs-pdk" / "nop.yml").write_text('vlsi.core.technology: "hammer.technology.missing"\n')
+    monkeypatch.chdir(tmp_path)
+    assert _make_dag(tmp_path, repo) == 1
+    err = capsys.readouterr().err
+    assert "hammer.technology.missing" in err and sys.prefix in err and "run sledgehammer setup" in err
+
+
 def test_missing_driver_fails_before_generating(tmp_path, monkeypatch, capsys) -> None:
     repo = _repo(tmp_path)
     (repo / "e2e" / "example-driver").unlink()

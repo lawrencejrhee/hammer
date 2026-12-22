@@ -487,6 +487,10 @@ def _cmd_make_dag(args: argparse.Namespace) -> int:
     except StageConfigError as e:
         print(f"No DAG was generated for '{design}':\n{e}", file=sys.stderr)
         return 1
+    except ModuleNotFoundError as e:
+        print(f"No DAG was generated for '{design}': {e}, on the Python in {sys.prefix}. If that lacks a plugin\n"
+              f"which you installed in your own environment, run sledgehammer setup there again.", file=sys.stderr)
+        return 1
     finally:
         sys.argv[0] = saved_argv0
         os.chdir(saved_cwd)
@@ -1949,6 +1953,10 @@ def _cmd_notify_test(args: argparse.Namespace) -> int:
 
 
 def main(argv: List[str] | None = None) -> int:
+    if argv is None:
+        from hammer.shell import sledgehammer_cli
+        # The checkout's .venv has the Postgres driver that a chip's own environment may lack.
+        sledgehammer_cli._delegate_to_checkout_venv("studio", wanted=pd_store.psycopg2 is None)
     parser = _build_parser()
     args = parser.parse_args(argv)
     # stderr only: scripts parse the stdout of stage-key and workspace-show

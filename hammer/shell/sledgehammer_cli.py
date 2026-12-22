@@ -128,12 +128,12 @@ def _checkout_for_cwd() -> str:
         level = parent
 
 
-def _delegate_to_checkout_venv() -> None:
+def _delegate_to_checkout_venv(command: str = "sledgehammer", wanted: bool = True) -> None:
     """Re-exec into the chosen checkout's venv when this copy runs on another python (a conda env, another checkout)."""
-    if os.environ.pop(DELEGATED_ENV, None):
+    if os.environ.pop(DELEGATED_ENV, None) or not wanted:
         return
     venv = os.path.join(_checkout_for_cwd(), ".venv")
-    exe = os.path.join(venv, "bin", "sledgehammer")
+    exe = os.path.join(venv, "bin", command)
     if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
         return
     if os.path.realpath(sys.prefix) == os.path.realpath(venv):

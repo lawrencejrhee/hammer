@@ -49,7 +49,7 @@ def _no_sledgehammer_hand_off(request, monkeypatch):
     """Keep sledgehammer_cli.main() from re-executing into a real checkout's venv; classes with real_hand_off = True opt out."""
     if not getattr(request.cls, "real_hand_off", False):
         from hammer.shell import sledgehammer_cli
-        monkeypatch.setattr(sledgehammer_cli, "_delegate_to_checkout_venv", lambda: None)
+        monkeypatch.setattr(sledgehammer_cli, "_delegate_to_checkout_venv", lambda *args, **kwargs: None)
 
 
 @pytest.fixture(autouse=True)
