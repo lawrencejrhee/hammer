@@ -86,7 +86,7 @@ def test_project_configs_passed_after_par_input_switch_par_at_once(tmp_path, too
     capsys.readouterr()
     f.run("par", f.par_input, f.config)  # the e2e Makefile passes the project ymls after par-input.json
     assert tool_runs[2:] == [("run_par", True)]
-    assert "rerun from syn after switching it" in capsys.readouterr().out
+    assert "mode set sledgehammer" in capsys.readouterr().out
 
 
 def test_rerunning_from_syn_carries_the_switch_into_par_input(tmp_path, tool_runs) -> None:

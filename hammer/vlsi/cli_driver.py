@@ -2403,11 +2403,12 @@ class CLIDriver:
             return 1
 
         driver, errors = self.args_to_driver(args)
+        legacy_hammer.follow_project_configs(driver)
         if legacy_hammer.apply(driver) and legacy_hammer.airflow_run_id():
             print(f"vlsi.core.build_system is hammer, which runs plain legacy Hammer driven by make, so "
                   f"{args['action']} does not run as a task of Airflow run {legacy_hammer.airflow_run_id()}. "
-                  f"Run it with make, or set vlsi.core.build_system: sledgehammer and run make buildfile "
-                  f"to regenerate the DAG.", file=sys.stderr)
+                  f"Run it with make, or go back to Airflow: type sledgehammer mode set sledgehammer where you build.",
+                  file=sys.stderr)
             return 1
 
         self.force_rerun = bool(args.get('force', False))

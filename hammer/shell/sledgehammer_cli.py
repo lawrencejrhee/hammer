@@ -46,6 +46,12 @@ Flow commands -- hammer's flags, the DAG as plumbing, no GUI required:
                                             stop its processes here and free its build folder
   sledgehammer cancel <run_id> --yes        stop that run, without asking first
 
+Whether the build in this directory runs as plain Hammer or as SledgeHammer:
+
+  mode set hammer              plain Hammer, with make syn, make par, ...
+  mode set sledgehammer        SledgeHammer, with sledgehammer syn, sledgehammer par, ...
+  mode                         which one it is now
+
 Which Postgres Airflow and the cache use:
 
   sledgehammer postgres show        where each points, and whether it answers
@@ -604,19 +610,27 @@ def _no_dag_exit(design, dag_file, dags_src):
 _RUN_LOCK_NAME = ".sledgehammer-run.lock"
 
 
-def _check_run_lock(obj_dir):
-    """Exit before triggering when another run that is, or may be, alive holds obj_dir."""
-    if not os.path.exists(os.path.join(obj_dir, _RUN_LOCK_NAME)):
-        return
+def _run_lock(obj_dir):
+    """(kind, text) of the run lock in obj_dir as hammer.vlsi.run_liveness judges it, or None if that failed."""
     try:
         r = subprocess.run([sys.executable, "-m", "hammer.vlsi.run_liveness", obj_dir],
                            capture_output=True, text=True, env=_airflow_env(), timeout=120)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        kind, text = got["kind"], got["text"]
+        return got["kind"], got["text"]
     except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
+        return None
+
+
+def _check_run_lock(obj_dir):
+    """Exit before triggering when another run that is, or may be, alive holds obj_dir."""
+    if not os.path.exists(os.path.join(obj_dir, _RUN_LOCK_NAME)):
+        return
+    found = _run_lock(obj_dir)
+    if not found:
         print(f"[sledgehammer] could not check whether another run holds {obj_dir}; "
               f"the run checks again when it starts.", file=sys.stderr)
         return
+    kind, text = found
     if kind in ("live", "busy", "unknown"):
         sys.exit(f"[sledgehammer] {text}")
     if kind == "stale":
@@ -736,6 +750,12 @@ def _cmd_run(args) -> int:
     dags_folder, dags_src = _dags_folder()
 
     design, obj_dir, dag_id, dag_file, baked = _find_build(a.obj_dir, a.top, user, dags_folder, dags_src)
+
+    from hammer.shell import sledgehammer_mode
+    plain = sledgehammer_mode.plain_config(dag_file, a.tools)
+    if plain:
+        sys.exit(f"[sledgehammer] {design} is in hammer mode, set in {plain}, so it runs with make.\n"
+                 f"  To run it here instead, type: {sledgehammer_mode.typed('sledgehammer', baked or obj_dir)}")
 
     if "pcb" in actions and not _dag_has_pcb(dag_file):
         sys.exit(f"[sledgehammer] {dag_file} predates the pcb stage, so asking it for pcb would run "
@@ -857,7 +877,17 @@ def _cmd_run(args) -> int:
         return 0
 
 
-def _cmd_buildfile(args) -> int:
+def _makefiles(args, env):
+    """The makefiles that make reads here, the ones they include too, when it gets the variables among these arguments.
+
+    make remakes an included one that is out of date before it reads any goal, so ask only after it has done that."""
+    variables = [arg for arg in args if "=" in arg and not arg.startswith("-")]
+    listed = subprocess.run(["make", "-s", "-f", "Makefile", "-f", "-", "sledgehammer-makefiles", *variables], env=env,
+                            input="sledgehammer-makefiles:\n\t@echo $(MAKEFILE_LIST)\n", capture_output=True, text=True)
+    return listed.stdout.split()
+
+
+def _cmd_buildfile(args, again=False) -> int:
     """Generate and register the DAG from the vlsi directory, as `make buildfile` does."""
     import getpass
     import re
@@ -890,7 +920,7 @@ def _cmd_buildfile(args) -> int:
         print(f"[dryrun] buildfile  PATH={bindir}:...  ->  {' '.join(cmd)}")
         return 0
     dags_folder, _ = _dags_folder()
-    user = getpass.getuser()
+    user, started = getpass.getuser(), time.time_ns()
 
     def cwd_dags():
         """{design: (obj_dir, stamp)} for this directory's DAGs; the stamp changes when a build relinks one."""
@@ -916,14 +946,23 @@ def _cmd_buildfile(args) -> int:
         return rc
     after = cwd_dags()
     built = sorted(d for d, (_, stamp) in after.items() if before.get(d, (None, None))[1] != stamp)
+    if not built and not again:
+        from hammer.shell import sledgehammer_mode
+        without = sledgehammer_mode.without_dag(_makefiles(rest, env), started)
+        if without:
+            print("[sledgehammer] that build has no DAG to run here yet, so make makes its files again", flush=True)
+            with sledgehammer_mode.set_aside(without):
+                return _cmd_buildfile(args, again=True)
     if not built and after:
         print("[sledgehammer] make generated no DAG; registered for this directory:")
         for design, (obj_dir, _) in sorted(after.items()):
             print(f"  sledgehammer_{design}_{user} (obj_dir {obj_dir})")
         return 0
     if not built:
+        from hammer.shell import sledgehammer_mode
+        how = sledgehammer_mode.typed("sledgehammer")
         print(f"[sledgehammer] make generated no DAG for this directory in {dags_folder}.\n"
-              f"  Check that vlsi.core.build_system is sledgehammer (not make), and that\n"
+              f"  Check that vlsi.core.build_system is sledgehammer (type: {how}), and that\n"
               f"  vlsi.core.airflow_dags_folder, if set, is the folder Airflow reads.")
         return 0
     for design in built:
@@ -999,11 +1038,14 @@ def main() -> int:
             return sledgehammer_cancel.main(args[1:])
         return _cmd_status(args[1:], list_only=(sub == "runs"))
 
-    if sub in ("buildfile", "build"):
+    if sub in ("buildfile", "build", "mode"):
         loaded = _load_stack_env()
         if loaded:
             print(f"[sledgehammer] stack env from {loaded}")
         os.environ.setdefault("AIRFLOW_HOME", REPO)
+        if sub == "mode":
+            from hammer.shell import sledgehammer_mode
+            return sledgehammer_mode.main(args[1:])
         return _cmd_buildfile(args[1:])
 
     # Legacy make-target spelling: `sledgehammer par-RocketTile` is the same
@@ -1074,6 +1116,12 @@ def main() -> int:
         os.execve(cmd[0], cmd, _airflow_env())
     except FileNotFoundError:
         _no_airflow_exit()
+
+
+def mode() -> int:
+    """The mode command, which is sledgehammer mode."""
+    sys.argv[1:1] = ["mode"]
+    return main()
 
 
 if __name__ == "__main__":

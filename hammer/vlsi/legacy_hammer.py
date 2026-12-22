@@ -16,9 +16,9 @@ database. `restored_after` gives an in-process caller its own values back once t
 cli_driver and the feature switches also check `is_legacy_hammer` directly, so the legacy path does
 not depend on the environment.
 
-The mode is read from the action's merged config. Stages after syn get it from the previous
-stage's output (par-input.json, par-output-full.json, ...) plus whatever configs make passes after
-it, so after switching vlsi.core.build_system, rerun from syn.
+The mode is read from the action's merged config. A stage after syn starts from the previous stage's
+output (par-input.json, par-output-full.json, ...), which holds the mode of that time, so
+`follow_project_configs` first gives it the one that the project's own configs set now.
 """
 import contextlib
 import json
@@ -77,8 +77,27 @@ def is_legacy_hammer(driver: Any) -> bool:
     return isinstance(value, str) and value == LEGACY_HAMMER
 
 
+def follow_project_configs(driver: Any) -> None:
+    """Run a stage that starts from an earlier stage's output in the mode that the project's configs set now.
+
+    The build's hammer.d lists those configs. When it does not tell, the stage keeps the mode it was handed, as does
+    a task of an Airflow run that hammer mode would stop."""
+    from hammer.shell import project_mode
+    given = [path for path, config in zip(driver.options.project_configs, driver.project_configs)
+             if BUILD_SYSTEM_KEY in config or project_mode.is_handed_on(path, driver.obj_dir)]
+    if not given or not project_mode.is_handed_on(given[-1], driver.obj_dir):
+        return
+    try:
+        mode = project_mode.mode_of(project_mode.config_lists(driver.obj_dir)[0])
+    except Exception:
+        return
+    if mode and not (mode == LEGACY_HAMMER and airflow_run_id()):
+        driver.database.set_setting(BUILD_SYSTEM_KEY, mode)
+
+
 def apply(driver: Any) -> bool:
     """Switch this process to legacy Hammer if the config asks for it. Returns whether it did."""
+    from hammer.shell import sledgehammer_mode
     global _applied
     if not is_legacy_hammer(driver):
         return False
@@ -95,9 +114,8 @@ def apply(driver: Any) -> bool:
     settings = ", ".join(f"{key}={str(value).lower()}" for key, value in LEGACY_SETTINGS.items())
     driver.log.info(f"vlsi.core.build_system is hammer: running plain legacy Hammer. Forced {forced} "
                     f"and {settings}; no dependency check, PD cache, sub-step resume, checkpoint streaming, "
-                    f"error scan, LVS report verdict, time-saved ledger, fingerprints or Postgres. Stages "
-                    f"after syn read build_system from the stage before them, so rerun from syn after "
-                    f"switching it.")
+                    f"error scan, LVS report verdict, time-saved ledger, fingerprints or Postgres. To go back, "
+                    f"type: {sledgehammer_mode.typed('sledgehammer')}")
     if overridden:
         driver.log.warning(f"vlsi.core.build_system is hammer, so these exported SledgeHammer switches "
                            f"are ignored: {', '.join(overridden)}.")

@@ -63,7 +63,7 @@ def test_a_dag_task_in_hammer_mode_fails_and_says_to_use_make(tmp_path, monkeypa
     assert _syn(tmp_path, "hammer") == 1
     err = capsys.readouterr().err
     assert "vlsi.core.build_system is hammer" in err
-    assert "manual__2026-10-12" in err and "make" in err
+    assert "manual__2026-10-12" in err and "make" in err and "mode set sledgehammer" in err
     assert syn_runs == []
 
 

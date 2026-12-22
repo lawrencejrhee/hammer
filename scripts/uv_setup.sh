@@ -398,6 +398,13 @@ for _d in "${_dirs[@]}"; do
     echo "           handing off to its checkout's venv; if it is stale, uninstall it from that environment."
 done
 echo "  $HOME/.local/bin/sledgehammer -> $REPO/.venv/bin/sledgehammer"
+_mode="$HOME/.local/bin/mode"
+if [ ! -e "$_mode" ] || grep -qs 'hammer\.shell' "$_mode"; then
+    ln -sfn "$REPO/.venv/bin/mode" "$_mode"
+    echo "  $_mode -> $REPO/.venv/bin/mode"
+else
+    echo "  WARNING: $_mode is another program and stays; type sledgehammer mode set ... instead of mode set ..."
+fi
 
 step "remove the old 'sledgehammer' shell function from ~/.bashrc"
 # It shadowed the real command; only the block this script used to write is removed, and only now that the link works.
