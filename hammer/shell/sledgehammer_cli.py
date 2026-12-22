@@ -515,6 +515,20 @@ def _dag_obj_dir(dag_file, key="OBJ_DIR"):
     return None
 
 
+def _other_python(dag_file):
+    """The Python that made this DAG, and so runs its stages, when it is not the one beside this copy."""
+    python = _dag_obj_dir(dag_file, "HAMMER_PY")
+    return python if python and os.path.dirname(python) != os.path.dirname(os.path.abspath(sys.executable)) else None
+
+
+def _no_cache_on(python):
+    """Why stages on this Python run without the cache, or None."""
+    if not os.path.exists(python):
+        return "which is gone"
+    found = subprocess.run([python, "-c", "import psycopg2"], capture_output=True, env=_airflow_env())
+    return "which has no psycopg2 and so no cache" if found.returncode else None
+
+
 def _dag_supports_forceall(dag_file):
     """True if the generated DAG forces per stage (it knows the 'forceall' Param)."""
     try:
@@ -756,6 +770,13 @@ def _cmd_run(args) -> int:
     if plain:
         sys.exit(f"[sledgehammer] {design} is in hammer mode, set in {plain}, so it runs with make.\n"
                  f"  To run it here instead, type: {sledgehammer_mode.typed('sledgehammer', baked or obj_dir)}")
+    python = _other_python(dag_file)
+    problem = _no_cache_on(python) if python else None
+    if python and problem:
+        first = "run sledgehammer setup in that environment, which\n  brings its plugins here, then " \
+            if os.path.exists(python) else ""
+        print(f"[sledgehammer] {design}'s DAG was made by {python}, {problem}.\n"
+              f"  To run its stages on this copy's Python, {first}type sledgehammer buildfile where you build.")
 
     if "pcb" in actions and not _dag_has_pcb(dag_file):
         sys.exit(f"[sledgehammer] {dag_file} predates the pcb stage, so asking it for pcb would run "
