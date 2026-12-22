@@ -137,7 +137,7 @@ def sledgehammer(tmp_path, port, *args, **env):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
 @pytest.mark.parametrize("args, asked", [
-    (["run", "syn", "-t", "Top", "--no-wait"], [["dags", "unpause"], ["dags", "trigger"]]),
+    (["run", "syn", "-t", "Top", "--no-wait"], [["dags", "trigger"]]),
     (["status", "--design", "Top"], [["dags", "list-runs"]]),
     (["dags", "unpause", "sledgehammer_Top_alice"], [["dags", "unpause"]]),
 ], ids=["run", "status", "passthrough"])

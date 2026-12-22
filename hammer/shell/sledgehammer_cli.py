@@ -779,7 +779,6 @@ def _cmd_run(args) -> int:
     if not a.workspace:
         _check_run_lock(baked or obj_dir)
 
-    _airflow("dags", "unpause", dag_id)
     conf = {s: True for s in actions}
     if a.module:
         conf["modules"] = a.module
@@ -816,7 +815,12 @@ def _cmd_run(args) -> int:
         sys.stderr.write(err)
         sys.exit("[sledgehammer] trigger failed")
     print(f"[sledgehammer] {dag_id} run {run_id} triggered: "
-          f"{' '.join(actions)}")
+          f"{' '.join(actions)}", flush=True)
+    # Airflow pauses a DAG when it first reads it, which it has by the time that a trigger works.
+    rc, out, err = _airflow("dags", "unpause", dag_id)
+    if rc != 0:
+        print(f"[sledgehammer] could not unpause {dag_id}, so this run may not start: {_airflow_error(rc, out, err)}\n"
+              f"  Unpause it with: sledgehammer dags unpause {dag_id}", file=sys.stderr)
     if a.no_wait:
         return 0
 
