@@ -498,7 +498,8 @@ def _cmd_make_dag(args: argparse.Namespace) -> int:
     for e in errs:
         print(f"WARNING: {e}", file=sys.stderr)
 
-    dag_label = args.dag_id or f"Hammer_{design}"
+    from hammer.shell.dags_folder import dag_id_in
+    dag_label = dag_id_in(obj_dir / "hammer_dag.py")
     if dep_graph:
         leaves = sorted(m for m, edges in dep_graph.items() if not edges[1])
         non_leaves = sorted(m for m, edges in dep_graph.items() if edges[1])
@@ -1179,13 +1180,18 @@ def _shared_dag_file(design: str, obj_dir: Optional[str]) -> str:
             raise design_share.ShareError(f"{obj_dir} has no hammer_dag.py; run make buildfile there first.")
         return path
     import getpass
-    from hammer.shell.sledgehammer_cli import _dags_folder
+    from hammer.shell.sledgehammer_cli import _builds_called, _dags_folder
     folder, src = _dags_folder()
-    path = os.path.join(folder, f"sledgehammer_{design}_{getpass.getuser()}.py")
-    if not os.path.isfile(path):
+    user = getpass.getuser()
+    found = _builds_called(design, folder, user)
+    if len(found) > 1:
+        raise design_share.ShareError(f"more than one of your builds is called {design}: "
+                                      f"{', '.join(obj_dir or name for name, obj_dir in found)}. Pass --obj-dir "
+                                      f"<build dir>.")
+    if not found:
         raise design_share.ShareError(f"no DAG registered for {design} in {folder} (from {src}). Pass "
                                       f"--obj-dir <build dir>, or run make buildfile first.")
-    return path
+    return os.path.join(folder, f"sledgehammer_{found[0][0]}_{user}.py")
 
 
 def _publish_design(design: str, obj_dir: Optional[str]):
@@ -1638,7 +1644,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_share = sub.add_parser(
         "share", help="Publish your design's files and let these partners pull them.")
-    p_share.add_argument("design", help="Design name: your build dir's basename, as in sledgehammer_<design>_<you>.")
+    p_share.add_argument("design", help="Design name: your build dir's basename.")
     p_share.add_argument("partners", nargs="+", help="Each partner's Postgres role (their username).")
     p_share.add_argument("--obj-dir", default=None,
                          help="Build dir whose hammer_dag.py to share (default: your registered DAG).")

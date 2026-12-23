@@ -126,7 +126,7 @@ class Project:
                     "PYTHONPATH": str(fake_postgres.REPO), "RUNS_LOG": str(self.log),
                     "PATH": os.pathsep.join([str(installed), os.path.dirname(sys.executable), os.environ["PATH"]])}
         for name in ("OBJ_DIR", "MAKEFLAGS", "MAKELEVEL", "SLEDGE_ENV_FILE", "SLEDGE_DRYRUN", "AIRFLOW_CTX_DAG_RUN_ID",
-                     "HAMMER_AIRFLOW_RUN_ID", "SLEDGE_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER"):
+                     "HAMMER_AIRFLOW_RUN_ID", "HAMMER_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER"):
             self.env.pop(name, None)
 
     def type(self, line: str, cwd: Optional[Path] = None, **env: Any) -> str:

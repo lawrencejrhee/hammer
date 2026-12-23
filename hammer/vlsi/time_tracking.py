@@ -1049,7 +1049,8 @@ def format_savings_report(events: List[Dict[str, Any]],
     #                  matter didn't change). SledgeHammer-only, like cache.
     #   legacy skip  - dep-check skips make would also have skipped (or the
     #                  make verdict is unknown). No SledgeHammer credit.
-    header = (f"{label:<30}  {'events':>6}  {'hits':>5}  {'miss':>5}  "
+    width = max([30, *(len(str(group)) for group in agg["groups"])])
+    header = (f"{label:<{width}}  {'events':>6}  {'hits':>5}  {'miss':>5}  "
               f"{'cache saved':>12}  {'depchk saved':>12}  {'legacy skip':>12}  "
               f"{'lgcy skip cpu':>13}  {'wall ran':>12}  {'cpu ran':>12}")
     lines.append("")
@@ -1059,7 +1060,7 @@ def format_savings_report(events: List[Dict[str, Any]],
                                                      + agg["groups"][k]["depsh_wall"])):
         b = agg["groups"][gk]
         lines.append(
-            f"{_short(gk, 30):<30}  {b['events']:>6}  {b['hits']:>5}  {b['misses']:>5}  "
+            f"{str(gk):<{width}}  {b['events']:>6}  {b['hits']:>5}  {b['misses']:>5}  "
             f"{_format_duration(b['cache_wall']):>12}  {_format_duration(b['depsh_wall']):>12}  "
             f"{_format_duration(b['deplegacy_wall']):>12}  "
             f"{_format_duration(b['deplegacy_cpu']):>13}  "
@@ -1115,11 +1116,6 @@ def format_savings_report(events: List[Dict[str, Any]],
         lines.append(f"  Note: {t['unquantified']} hit(s) had no recorded duration "
                      f"(blob predates duration tracking) and are excluded from the saved total.")
     return "\n".join(lines)
-
-
-def _short(s: str, n: int) -> str:
-    s = str(s)
-    return s if len(s) <= n else s[: n - 3] + "..."
 
 
 def exclude_depcheck_skips(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

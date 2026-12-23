@@ -335,7 +335,16 @@ def main(argv) -> int:
     if run:
         dag_id, run_id = run["dag_id"], run["run_id"]
     if folder is None:
-        folder = sledgehammer_cli._dag_obj_dir(os.path.join(dags_folder, f"{dag_id}.py"))
+        builds = [(sledgehammer_cli._dag_id(design, dags_folder, user), sledgehammer_cli._dag_obj_dir(path))
+                  for design, path in sledgehammer_cli._registered_dags(dags_folder, user)]
+
+        def held_by_it(where):
+            held = run_liveness.read_run_lock(os.path.join(where, run_liveness.RUN_LOCK_NAME))[1]
+            return _ours(held, dag_id, run_id)
+
+        # The DAG of a build can have got another id since that run began, and then only the lock names its folder.
+        folder = next((obj_dir for made, obj_dir in builds if made == dag_id), None) or \
+            next((obj_dir for _, obj_dir in builds if obj_dir and held_by_it(obj_dir)), None)
 
     host = got.get("host") or run_liveness.this_host()
     tasks = [run_liveness.Task(*t[:5], None) for t in (run or {}).get("tasks", [])]

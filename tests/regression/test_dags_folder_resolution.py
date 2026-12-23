@@ -67,7 +67,7 @@ def test_linker_and_run_agree_on_the_airflow_env_var(tmp_path, monkeypatch) -> N
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
-def test_make_dag_links_where_run_looks_not_into_the_cwd(tmp_path, monkeypatch) -> None:
+def test_make_dag_links_where_run_looks_not_into_the_cwd(tmp_path, monkeypatch, capsys) -> None:
     e2e = tmp_path / "repo" / "e2e"
     files = {
         "configs-env/x-env.yml": f'synthesis.mocksynth.temp_folder: "{tmp_path / "mock"}"\n',
@@ -89,7 +89,8 @@ def test_make_dag_links_where_run_looks_not_into_the_cwd(tmp_path, monkeypatch) 
         "--design-dir", str(e2e / "configs-design" / "d"),
     ]) == 0
     linked = [p.name for p in (tmp_path / "scheduler-dags").iterdir()]
-    assert len(linked) == 1 and linked[0].startswith("sledgehammer_d_")
+    assert len(linked) == 1 and ".build-nop-nop.d_" in linked[0]
+    assert f"register it within a few minutes as {linked[0][:-len('.py')]}." in capsys.readouterr().err
     assert not (tmp_path / "repo" / "dags").exists()
 
 

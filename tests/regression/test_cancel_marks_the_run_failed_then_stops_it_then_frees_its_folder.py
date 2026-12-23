@@ -14,7 +14,7 @@ from hammer.shell import sledgehammer_cancel, sledgehammer_cli
 from hammer.vlsi import run_liveness
 
 HERE = "here.example"
-DAG = "sledgehammer_Top_alice"
+DAG = "sledgehammer_vlsi.build.Top_alice"
 ME = os.getuid()
 
 
@@ -425,6 +425,24 @@ class TestTarget:
         assert world.events[:2] == [("db", "read", "alice", "", "old"), ("db", "fail", DAG, "old")]
         assert not world.lock.exists()
 
+    @pytest.mark.parametrize("link, dag_id", [("sledgehammer_Top_alice", DAG), (DAG, "sledgehammer_Top_alice"),
+                                              ("sledgehammer_Top_alice", "sledgehammer_Top_alice"), (DAG, DAG)])
+    def test_a_run_id_frees_the_folder_of_its_dag_although_that_got_another_id(self, world, tmp_path, link,
+                                                                               dag_id) -> None:
+        (world.obj / "hammer_dag.py").write_text(f"OBJ_DIR = \"{world.obj}\"\n    dag_id='{DAG}',\n")
+        world.dag_file.rename(world.dag_file.parent / f"{link}.py")
+        world.hold(dag_id=dag_id)
+        for other in ("a", "b"):  # A copy that has the lock too, and a build that no run holds.
+            (tmp_path / other).mkdir()
+            (tmp_path / other / "dag.py").write_text(f'OBJ_DIR = "{tmp_path / other}"\n')
+            (world.dag_file.parent / f"sledgehammer_{other}_alice.py").symlink_to(tmp_path / other / "dag.py")
+        if dag_id == DAG:
+            shutil.copy(world.lock, tmp_path / "a")
+        world.runs = [_run(dag_id=dag_id)]
+        assert world.cancel("old", "--yes") == 0
+        assert world.events[1] == ("db", "fail", dag_id, "old") and not world.lock.exists()
+        assert (tmp_path / "a" / ".sledgehammer-run.lock").exists() == (dag_id == DAG)
+
     def test_a_run_id_none_of_my_dags_has_is_refused(self, world) -> None:
         world.runs = []
         with pytest.raises(SystemExit) as err:
@@ -525,6 +543,17 @@ class TestTarget:
         assert world.events[:2] == [("db", "read", "alice", dag_id, "old"), ("db", "fail", DAG, "old")]
         assert (ws / ".sledgehammer-run.lock").exists() == held and not world.lock.exists()
 
+    @pytest.mark.parametrize("name", ["build/Top", "vlsi/build/Top/", "./build/Top"])
+    @pytest.mark.parametrize("workspace", [False, True])
+    def test_a_design_can_be_named_by_the_path_of_its_build(self, world, tmp_path, workspace, name) -> None:
+        folder = world.obj
+        if workspace:
+            folder = tmp_path / "ws" / "Top"
+            folder.mkdir(parents=True)
+            shutil.move(str(world.lock), str(folder))
+        assert world.cancel("--obj_dir", str(folder), "-t", name, "--yes") == 0
+        assert world.events[1] == ("db", "fail", DAG, "old") and not (folder / ".sledgehammer-run.lock").exists()
+
     @pytest.mark.parametrize("design, dag_id", [([], ""), (["-t", "Top"], DAG)])
     @pytest.mark.parametrize("made", [False, True])
     def test_a_workspace_folder_that_no_run_holds_lists_my_runs(self, world, tmp_path, capsys, made, design,
@@ -563,7 +592,7 @@ class TestTarget:
         assert world.events[0] == ("db", "read", "alice", DAG, "old")
 
     def test_a_folder_that_a_run_of_another_user_holds_is_left_alone(self, world) -> None:
-        world.hold("a1", "sledgehammer_Top_ann")
+        world.hold("a1", "sledgehammer_vlsi.build.Top_ann")
         world.runs = []
         with pytest.raises(SystemExit, match="nothing of run a1 runs on this host"):
             world.cancel("a1", "--obj_dir", str(world.obj), "--yes")

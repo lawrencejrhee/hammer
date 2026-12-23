@@ -56,7 +56,7 @@ vlsi.core:
 
   # SledgeHammer DAG generation. None of these change a stage's results.
   airflow_dags_folder: null # Folder the generated DAG is linked into (null: the folder `sledgehammer run` resolves).
-  airflow_dag_id: null # Airflow dag_id (null: sledgehammer_<design>_<user>).
+  airflow_dag_id: null # Airflow dag_id (null: sledgehammer_<path of the build folder>_<user>).
   airflow_edge: false # Run every task on an EdgeExecutor queue as the DAG owner.
   airflow_queue: null # That queue's name (null: the generating user's name).
   # Config files only some stages read. A file listed under a stage is taken out of every other stage's

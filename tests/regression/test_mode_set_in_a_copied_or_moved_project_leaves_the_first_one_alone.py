@@ -58,7 +58,7 @@ def test_a_moved_project_changes_both_ways(p) -> None:
     settle(there)
     assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer", cwd=there)
     p.type("sledgehammer buildfile", cwd=there)
-    assert p.dags() == [there / "build" / "top" / "hammer_dag.py"]
+    assert [dag for dag in p.dags() if dag.exists()] == [there / "build" / "top" / "hammer_dag.py"]
     p.type("make par", cwd=there)
     assert p.runs()[2:] == ["run_synthesis plain", "run_par plain"]
 
@@ -75,8 +75,8 @@ def test_sledgehammer_buildfile_makes_the_dag_of_a_copy(tmp_path, makefile, then
     p.type(f"cp -a vlsi vlsi2 && {then}", cwd=tmp_path)
     first, there = files_in(p.root), tmp_path / "vlsi2"
     p.type("sledgehammer buildfile", cwd=there)
-    assert p.dags() == [there / "build" / "top" / "hammer_dag.py"]
-    assert f'WORK_DIR = "{there}"' in p.dags()[0].read_text() and files_in(p.root) == first
+    assert p.dags() == [p.obj / "hammer_dag.py", there / "build" / "top" / "hammer_dag.py"]
+    assert f'WORK_DIR = "{there}"' in p.dags()[1].read_text() and files_in(p.root) == first
 
 
 def test_a_config_that_has_a_new_name_in_the_copy_is_still_found_there(p) -> None:

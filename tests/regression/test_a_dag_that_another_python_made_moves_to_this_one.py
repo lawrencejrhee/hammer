@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from hammer.shell import sledgehammer_cli
+from hammer.shell.dags_folder import dag_id_in
 from hammer.vlsi import hammer_build_systems, run_liveness
 from tests.utils import fake_postgres
 from tests.utils.mode_project import MAKEFILE, Project, settle
@@ -66,21 +67,17 @@ def test_sledgehammer_buildfile_makes_the_dag_again_on_its_own_python(tmp_path, 
     p, dag = made_by(python)
     assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
     said = p.type("sledgehammer buildfile")
-    assert "registered sledgehammer_top_" in said and "The Makefile here" not in said
+    assert "registered sledgehammer_vlsi.build.top_" in said and "The Makefile here" not in said
     assert (f"NOTE: this build's DAG was made by the Hammer in {other} before.\n"
             f"  To go back to that one later, delete {p.obj}/hammer.d first.\n" in said) == (has == "another Hammer")
     assert MINE in dag.read_text()
     assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
 
 
-def _dag_id(dag):
-    return f"sledgehammer_{dag.parent.name}_{getpass.getuser()}"
-
-
 def _start_a_run(dag):
     # No database can be asked here, so whether this run, on another computer, has ended is not known.
     (dag.parent / run_liveness.RUN_LOCK_NAME).write_text(json.dumps(
-        {"run_id": "cli_1", "dag_id": _dag_id(dag), "host": "far.away", "user": "x"}))
+        {"run_id": "cli_1", "dag_id": dag_id_in(dag), "host": "far.away", "user": "x"}))
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
@@ -96,7 +93,7 @@ def test_while_a_run_of_another_hammer_works_its_dag_stays(tmp_path, made_by, ha
     before, listed = dag.read_text(), (p.obj / "hammer.d").read_text()
     said = p.type(f"{line} || echo failed")
     if hammer == "another" and held:
-        assert f"a run of {_dag_id(dag)} on far.away may not have ended, and it uses the Hammer in {other}.\n" in said
+        assert f"a run of {dag_id_in(dag)} on far.away may not have ended, and it uses the Hammer in {other}.\n" in said
         assert f"by typing in a new terminal on far.away:\n    source '{other}/venv.sh'\n" \
                f"    sledgehammer cancel cli_1 --obj_dir {p.obj}\n" in said
         assert "failed\n" in said and "registered" not in said and "NOTE: this build's DAG" not in said
@@ -258,7 +255,7 @@ def test_a_run_in_one_build_keeps_no_other_build_from_being_made(tmp_path) -> No
     _start_a_run(b)
     before = b.read_text()
     said = p.type("sledgehammer buildfile TOP=a")
-    assert "registered sledgehammer_a_" in said and MINE in a.read_text()
+    assert "registered sledgehammer_vlsi.build.a_" in said and MINE in a.read_text()
     assert f"delete {a.parent}/hammer.d first" in said and "build/b" not in said and "cli_1" not in said
     assert "cli_1" in p.type("sledgehammer buildfile TOP=b || true") and b.read_text() == before
 
@@ -270,7 +267,7 @@ def test_a_copy_of_that_project_gets_its_own_dag_meanwhile(tmp_path, made_by) ->
     p.type(f"cp -a {p.root} {tmp_path}/copy")
     before = dag.read_text()
     said = p.type("sledgehammer buildfile", cwd=tmp_path / "copy")
-    assert "registered sledgehammer_top_" in said and "made by the Hammer" not in said
+    assert "registered sledgehammer_copy.build.top_" in said and "made by the Hammer" not in said
     assert dag.read_text() == before
 
 

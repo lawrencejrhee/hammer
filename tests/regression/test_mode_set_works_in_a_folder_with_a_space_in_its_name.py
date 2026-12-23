@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32" or shutil.which("make") 
 def p(tmp_path):
     """A project in sledgehammer mode. make has no targets with a space, so its OBJ_DIR is a relative one."""
     p = Project(tmp_path / "my chip" / "vlsi", "sledgehammer", MAKEFILE.replace("$(abspath build/top)", "build/top"))
-    assert "registered sledgehammer_top_" in p.type("sledgehammer buildfile")
+    assert "registered sledgehammer_vlsi.build.top_" in p.type("sledgehammer buildfile")
     settle(p.obj)
     return p
 

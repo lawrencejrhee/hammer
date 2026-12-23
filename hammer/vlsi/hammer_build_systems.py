@@ -656,25 +656,28 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
     # workspace resolver uses it to pick <workspace_root>/<design> at run time.
     design_name = os.path.basename(obj_dir.rstrip("/")) or top_module
 
-    # DAG id must be globally unique once DAGs share one Airflow instance (the
-    # SledgeHammer Studio shared-workspace goal; Airflow keeps only ONE DAG per
-    # dag_id). top_module ALONE is not unique: many Chipyard configs share a
-    # top_module (e.g. ChipTop), and two users building the SAME design would
-    # collide. Default format is `sledgehammer_<module>_<user>` (tool_module_user,
-    # where module = design_name); an explicit override via `make-dag --dag-id`
+    # Airflow keeps only ONE DAG per dag_id, and builds of several projects and
+    # users share one Airflow, so the default is the path of the build and its
+    # user (dag_id_of); an explicit override via `make-dag --dag-id`
     # (vlsi.core.airflow_dag_id) wins if set. Sanitize to Airflow's allowed
     # dag_id charset [A-Za-z0-9_.-].
     try:
         gen_user = os.environ.get("USER") or getpass.getuser()
     except Exception:
         gen_user = "unknown"
+    from hammer.shell.dags_folder import dag_id_of
     from hammer.vlsi import sledge_settings
     dag_id_override = sledge_settings.text(driver, "vlsi.core.airflow_dag_id")
     unique_dag_id = re.sub(
         r"[^A-Za-z0-9_.-]", "_",
         str(dag_id_override) if dag_id_override
-        else f"sledgehammer_{design_name}_{gen_user}",
+        else dag_id_of(obj_dir, gen_user),
     )
+    running = _dag_id_of_the_run_in(driver, obj_dir, dag_file)
+    if running and running != unique_dag_id:
+        print(f"NOTE: a run of {running} has not ended, so this DAG keeps that name. "
+              f"Make it again once the run has ended or is cancelled.")
+        unique_dag_id = running
 
     # Per-user edge execution: vlsi.core.airflow_edge routes every task of this
     # DAG to an EdgeExecutor queue (default: the generating user's name, or
@@ -1660,6 +1663,17 @@ def _preserve_hand_edits(dag_file: str, new_text: str) -> None:
     print("=" * 72)
 
 
+def _dags_folder_of(driver) -> str:
+    """The vlsi.core.airflow_dags_folder config key if set, else whatever `sledgehammer run` resolves
+    (hammer.shell.dags_folder), so a DAG is always linked where it will be looked up."""
+    from hammer.shell.dags_folder import resolve_dags_folder
+    try:
+        dags_folder = driver.database.get_setting("vlsi.core.airflow_dags_folder")
+    except Exception:
+        dags_folder = None
+    return dags_folder or resolve_dags_folder()[0]
+
+
 def _take_over_from_another_hammer(driver: HammerDriver) -> None:
     """Say which other Hammer made this folder's DAG, if one did. Exit while a run of that DAG may go on, as the rest of
     the run would then use this Hammer."""
@@ -1743,33 +1757,39 @@ def _run_in(obj_dir: str, dag_file: str) -> Tuple[dict, Optional[Any]]:
     return held, None if verdict.kind in over else verdict
 
 
+def _dag_id_of_the_run_in(driver, obj_dir: str, dag_file: str) -> Optional[str]:
+    """The id of this folder's DAG while a run of it goes on, or None. Airflow starts no further stage of a run once its
+    DAG has another id."""
+    from hammer.vlsi import run_liveness
+    if run_liveness._other_owner(os.path.join(obj_dir, run_liveness.RUN_LOCK_NAME)):
+        return None
+    held, verdict = _run_in(obj_dir, dag_file)
+    if not verdict:
+        return None
+    link = os.path.join(_dags_folder_of(driver), f"{held['dag_id']}.py")
+    of_another_build = os.path.exists(link) and not os.path.samefile(link, dag_file)
+    return None if of_another_build else held["dag_id"]
+
+
 def _link_dag_into_dags_folder(driver, dag_file: str, dag_id: str) -> None:
     """Symlink the generated DAG into a watched dags folder so it is
     triggerable immediately, with no manual publish step.
 
-    The folder is the vlsi.core.airflow_dags_folder config key if set, else
-    whatever `sledgehammer run` resolves (hammer.shell.dags_folder), so a DAG
-    is always linked where it will be looked up. The link is named after the
-    dag_id, and a symlink rather than a copy so every regeneration is served
-    fresh. Failures only warn -- generation itself already succeeded.
+    The link is named after the dag_id, and a symlink rather than a copy so
+    every regeneration is served fresh. A link to this DAG under any other
+    name goes, as it has one id.
+    Failures only warn -- generation itself already succeeded.
     """
-    dags_folder = None
     try:
-        dags_folder = driver.database.get_setting("vlsi.core.airflow_dags_folder")
-    except Exception:
-        pass
-    try:
-        if not dags_folder:
-            from hammer.shell.dags_folder import resolve_dags_folder
-            dags_folder = resolve_dags_folder()[0]
+        dags_folder = _dags_folder_of(driver)
         os.makedirs(dags_folder, exist_ok=True)
         link = os.path.join(dags_folder, dag_id + ".py")
         if os.path.islink(link):
             old = os.path.realpath(link)
             if old != os.path.realpath(dag_file) and os.path.exists(old):
                 print(f"NOTE: {dag_id} now builds {os.path.dirname(dag_file)} instead of "
-                      f"{os.path.dirname(old)}. Builds whose obj_dir has the same name share "
-                      f"one DAG id, so regenerate that one to switch back.")
+                      f"{os.path.dirname(old)}, which has that DAG id too. Regenerate that one to "
+                      f"switch back.")
             os.remove(link)
         elif os.path.lexists(link):
             backup = f"{link}.replaced-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -1777,6 +1797,11 @@ def _link_dag_into_dags_folder(driver, dag_file: str, dag_id: str) -> None:
             print(f"NOTE: {link} was not a link from an earlier build; moved it to {backup}.")
         os.symlink(os.path.abspath(dag_file), link)
         print(f"Linked DAG into dags folder: {link} -> {dag_file}")
+        for other in list(os.scandir(dags_folder)):
+            with contextlib.suppress(OSError):
+                if other.name != dag_id + ".py" and other.is_symlink() and os.path.samefile(other.path, dag_file):
+                    os.remove(other.path)
+                    print(f"NOTE: the DAG of this build is called {dag_id} now; it was {other.name[:-len('.py')]}.")
     except Exception as e:
         print(f"WARNING: could not link the DAG into a dags folder ({e}). "
               f"Link it by hand:  ln -sfn {dag_file} <dags_folder>/{dag_id}.py")

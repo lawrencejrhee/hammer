@@ -699,6 +699,17 @@ def _dag_has_pcb(dag_file):
         return True
 
 
+def _registered_dags(dags_folder, user):
+    """[(design, dag file)] of this user's registered DAGs whose builds exist, by name."""
+    head, tail = "sledgehammer_", f"_{user}.py"
+    try:
+        names = sorted(os.listdir(dags_folder))
+    except OSError:
+        return []
+    return [(fn[len(head):-len(tail)], os.path.join(dags_folder, fn)) for fn in names
+            if fn.startswith(head) and fn.endswith(tail) and os.path.isfile(os.path.join(dags_folder, fn))]
+
+
 def _dags_for_cwd(dags_folder, user):
     """[(design, obj_dir)] for registered DAGs that build under the cwd or were generated from it.
 
@@ -707,20 +718,63 @@ def _dags_for_cwd(dags_folder, user):
     """
     here = os.path.realpath(os.getcwd())
     hits = []
-    try:
-        names = sorted(os.listdir(dags_folder))
-    except OSError:
-        return hits
-    for fn in names:
-        if not (fn.startswith("sledgehammer_") and fn.endswith(f"_{user}.py")):
-            continue
-        path = os.path.join(dags_folder, fn)
+    for design, path in _registered_dags(dags_folder, user):
         od = _dag_obj_dir(path)
         wd = _dag_obj_dir(path, "WORK_DIR")
         if od and ((os.path.realpath(od) + os.sep).startswith(here + os.sep)
                    or (wd and os.path.realpath(wd) == here)):
-            hits.append((fn[len("sledgehammer_"):-len(f"_{user}.py")], od))
+            hits.append((design, od))
     return hits
+
+
+def _as_design(name):
+    """A name from the command line in the form of a design, which is the path of its build with dots for slashes."""
+    return name.strip("/").replace("/", ".")
+
+
+def _is_called(name, design, obj_dir):
+    """Whether a name from the command line can mean this build: its folder's path or the end of that, or its design."""
+    folders = (obj_dir or "").split(os.sep)[1:]
+    return _as_design(name) in [design, *(_as_design("/".join(folders[i:])) for i in range(len(folders)))]
+
+
+def _builds_called(name, dags_folder, user):
+    """[(design, obj_dir)] of the builds that a name can mean: that folder's only, else this directory's, else any."""
+    from hammer.shell.dags_folder import has_last_folder_only
+    dags = [(design, _dag_obj_dir(path)) for design, path in _registered_dags(dags_folder, user)]
+    folder = [dag for dag in dags if dag[1] and os.path.realpath(dag[1]) == os.path.realpath(name)]
+    if folder or os.path.isdir(name) and ("/" in name or os.path.isfile(os.path.join(name, "hammer.d"))):
+        return folder[:1]
+    for some in (_dags_for_cwd(dags_folder, user), dags):
+        found = [dag for dag in some if _is_called(name, *dag)]
+        exact = [(design, obj_dir) for design, obj_dir in found if design == _as_design(name)
+                 and not (obj_dir and has_last_folder_only(f"sledgehammer_{design}_{user}", obj_dir, user))]
+        if found:
+            return exact or found
+    return []
+
+
+def _choices(dags):
+    """These [(design, obj_dir)] as -t takes them: by name, or by folder when another one is called that too."""
+    return ", ".join(obj_dir if obj_dir and sum(_is_called(design, *dag) for dag in dags) > 1 else design
+                     for design, obj_dir in dags)
+
+
+def _build_named(name, dags_folder, user):
+    """The one design that a name on the command line means, or the name itself when no design has it."""
+    found = _builds_called(name, dags_folder, user)
+    if len(found) > 1:
+        sys.exit(f"[sledgehammer] more than one of your builds is called {name}. Say which: {_choices(found)}")
+    return found[0][0] if found else _as_design(name)
+
+
+def _design_in(obj_dir, dags_folder, user):
+    """The design that is built in this folder, or None when it has no registered DAG."""
+    for design, path in _registered_dags(dags_folder, user):
+        od = _dag_obj_dir(path)
+        if od and os.path.realpath(od) == os.path.realpath(obj_dir):
+            return design
+    return None
 
 
 def _infer_obj_dir():
@@ -779,14 +833,24 @@ def _check_run_lock(obj_dir):
         print(f"[sledgehammer] {text}")
 
 
+def _dag_id(design, dags_folder, user):
+    """The id in the DAG file. Its link here has the name of before when another checkout gave it a new one."""
+    from hammer.shell.dags_folder import dag_id_in
+    linked = f"sledgehammer_{design}_{user}"
+    return dag_id_in(os.path.join(dags_folder, f"{linked}.py")) or linked
+
+
 def _find_build(obj_dir_arg, top, user, dags_folder, dags_src, quiet=False):
     """(design, obj_dir, dag_id, dag_file, baked OBJ_DIR) of the build the flags or the cwd name, or exit."""
+    from hammer.shell.dags_folder import dag_id_of
     # A registered DAG already carries its OBJ_DIR and design, baked in when it
     # was generated -- running one needs no Makefile and no working directory.
     # Explicit flags win; otherwise the DAG that builds under, or was generated
     # from, the cwd is the one meant.
     obj_dir = os.path.abspath(obj_dir_arg) if obj_dir_arg else None
-    design = top
+    design = _design_in(obj_dir, dags_folder, user) if obj_dir else None
+    if top and not (design and _is_called(top, design, obj_dir)):
+        design = _build_named(top, dags_folder, user)
     if design and not obj_dir:
         named = os.path.join(dags_folder, f"sledgehammer_{design}_{user}.py")
         if not os.path.exists(named):
@@ -796,9 +860,11 @@ def _find_build(obj_dir_arg, top, user, dags_folder, dags_src, quiet=False):
             obj_dir, src = got, "the registered DAG"
     if not obj_dir and not design:
         hits = _dags_for_cwd(dags_folder, user)
+        if len(hits) > 1 and os.environ.get("OBJ_DIR"):
+            hits = [hit for hit in hits if os.path.realpath(hit[1]) == os.path.realpath(os.environ["OBJ_DIR"])] or hits
         if len(hits) > 1:
             sys.exit(f"[sledgehammer] more than one registered DAG belongs to this directory: "
-                     f"{', '.join(d for d, _ in hits)}. Pick one with -t <design>.")
+                     f"{_choices(hits)}. Pick one with -t <design>.")
         if hits:
             design, obj_dir, src = hits[0][0], hits[0][1], "the registered DAG"
     if not obj_dir:
@@ -812,18 +878,19 @@ def _find_build(obj_dir_arg, top, user, dags_folder, dags_src, quiet=False):
         obj_dir = os.path.abspath(obj_dir)
     if not obj_dir_arg and not quiet:
         print(f"[sledgehammer] obj_dir from {src}: {obj_dir}")
-    design = design or os.path.basename(obj_dir.rstrip("/"))
-    dag_id = f"sledgehammer_{design}_{user}"
-    dag_file = os.path.join(dags_folder, f"{dag_id}.py")
+    design = design or _design_in(obj_dir, dags_folder, user) or os.path.basename(obj_dir.rstrip("/"))
+    dag_file = os.path.join(dags_folder, f"sledgehammer_{design}_{user}.py")
 
     if not os.path.exists(dag_file):
+        if not top:
+            design, dag_file = obj_dir, os.path.join(dags_folder, f"{dag_id_of(obj_dir, user)}.py")
         _no_dag_exit(design, dag_file, dags_src)
+    dag_id = _dag_id(design, dags_folder, user)
     baked = _dag_obj_dir(dag_file)
     if baked and os.path.realpath(baked) != os.path.realpath(obj_dir):
         sys.exit(
             f"[sledgehammer] {dag_id} is registered for {baked}, not {obj_dir}.\n"
-            f"  Both builds are named {design}, and only the one generated last is registered.\n"
-            f"  Regenerate the DAG from {obj_dir} (sledgehammer buildfile) to switch to it.")
+            f"  To register {obj_dir} too, run sledgehammer buildfile where you build it.")
     return design, obj_dir, dag_id, dag_file, baked
 
 
@@ -839,7 +906,8 @@ def _cmd_run(args) -> int:
                    "registered DAG, or $OBJ_DIR / the only build/<x>, when omitted")
     # hammer spells the design's top module -t/--top; --design is our alias
     p.add_argument("-t", "--top", "--design", dest="top",
-                   help="top module / design name (default: obj_dir basename)")
+                   help="the build to run: its folder's path or the end of that, like chip/build "
+                        "(default: this directory's)")
     p.add_argument("--module", action="append", default=[],
                    help="restrict to these modules (hierarchical flows)")
     # hammer's --force; --redo is the DAG conf key and stays as an alias
@@ -1102,7 +1170,7 @@ def _cmd_buildfile(args, again=False) -> int:
         from hammer.shell import sledgehammer_mode
         without = sledgehammer_mode.without_dag(_makefiles(rest, env), started)
         if without:
-            print("[sledgehammer] that build has no DAG to run here yet, so make makes its files again", flush=True)
+            print("[sledgehammer] that build has no up-to-date DAG here, so make makes its files again", flush=True)
             with sledgehammer_mode.set_aside(without):
                 return _cmd_buildfile(args, again=True)
     if not built and after:
@@ -1154,13 +1222,18 @@ def _cmd_status(args, list_only=False) -> int:
     a = p.parse_args(args)
     user = getpass.getuser()
     if a.design:
-        dag_ids = [f"sledgehammer_{a.design}_{user}"]
+        from hammer.shell.dags_folder import dag_id_in
+        dags_folder = _dags_folder()[0]
+        dag_ids = [dag_id_in(os.path.join(a.design, "hammer_dag.py"))
+                   or _dag_id(_build_named(a.design, dags_folder, user), dags_folder, user)]
     else:
         out = _from_airflow("dags", "list", "-o", "plain")
         # match the _<user> suffix, not a substring: user "u" must not see
         # sledgehammer_Top_uma. Airflow can list one DAG many times, so keep each once.
         dag_ids = list(dict.fromkeys(l.split()[0] for l in out.splitlines()
                                      if l.startswith("sledgehammer_") and l.split()[0].endswith(f"_{user}")))
+    names = {dag_id: dag_id[len("sledgehammer_"):-len("_" + user)] for dag_id in dag_ids}
+    width = max([18, *map(len, names.values())])
     listed = False
     for dag_id in dag_ids:
         out = _from_airflow("dags", "list-runs", dag_id, "-o", "plain")
@@ -1171,8 +1244,7 @@ def _cmd_status(args, list_only=False) -> int:
         listed = True
         if list_only:
             for r in rows:
-                print(f"  {dag_id[len('sledgehammer_'):-len('_' + user)]:18s} "
-                      f"{r[1]:44s} {r[2]}")
+                print(f"  {names[dag_id]:{width}s} {r[1]:44s} {r[2]}")
             continue
         rid = a.run_id or rows[0][1]
         state = next((r[2] for r in rows if r[1] == rid), "?")

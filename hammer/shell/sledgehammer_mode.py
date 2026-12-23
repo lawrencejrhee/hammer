@@ -412,15 +412,25 @@ def _finished(build: Build, mode: str) -> List[str]:
 
 def _has_dag(build: Build) -> bool:
     """Whether the last buildfile also made this user's DAG and registered it; in the other modes it makes none. One
-    that another checkout's Hammer made does not count, nor one on another Python where stages get no cache."""
+    that another checkout's Hammer made does not count, nor one on another Python where stages get no cache, nor one
+    that is named after the last folder of its path only, as other builds can have that name too."""
+    from hammer.shell.dags_folder import dag_id_in, has_last_folder_only
     dag = os.path.join(build.obj_dir, "hammer_dag.py")
     folder, _ = sledgehammer_cli._dags_folder()
+    user = getpass.getuser()
     python = sledgehammer_cli._other_python(dag)
     return _time(dag) >= _time(os.path.join(build.obj_dir, "hammer.d")) and os.path.isdir(folder) \
         and not (python and any(sledgehammer_cli._made_with(python))) \
+        and not (has_last_folder_only(dag_id_in(dag), build.obj_dir, user) and not _names_its_dag(build)) \
         and any(os.path.realpath(entry.path) == os.path.realpath(dag) for entry in os.scandir(folder)
                 # vlsi.core.airflow_dag_id gives a DAG a name without its user.
-                if entry.name.endswith(f"_{getpass.getuser()}.py") or not entry.name.startswith("sledgehammer_"))
+                if entry.name.endswith(f"_{user}.py") or not entry.name.startswith("sledgehammer_"))
+
+
+def _names_its_dag(build: Build) -> bool:
+    """Whether one of its configs gives the DAG its name, which can be any."""
+    return any("airflow_dag_id" in _text(path) for configs in project_mode.config_lists(build.obj_dir)
+               for path in configs if os.path.isfile(path))
 
 
 def without_dag(makefiles: List[str], started: int) -> List[str]:

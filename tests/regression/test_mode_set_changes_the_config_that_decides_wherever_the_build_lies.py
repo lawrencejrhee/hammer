@@ -25,7 +25,7 @@ def here(tmp_path, monkeypatch):
         _config(project / name)
     monkeypatch.chdir(project)
     monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path / "airflow"))
-    for name in ("OBJ_DIR", "SLEDGE_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER"):
+    for name in ("OBJ_DIR", "HAMMER_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER"):
         monkeypatch.delenv(name, raising=False)
     return project
 

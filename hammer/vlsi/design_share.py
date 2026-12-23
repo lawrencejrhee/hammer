@@ -580,12 +580,18 @@ def republish_if_shared(driver: Any) -> Optional[str]:
             return None
         work_dir = _driver_work_dir(driver)
         stored = pd_store.stored_design_bundle(design) or {}
-        source = (stored.get("source") or {}).get("work_dir")
+        source, built = ((stored.get("source") or {}).get(key) for key in ("work_dir", "obj_dir"))
         if source:
             if os.path.realpath(source) != os.path.realpath(work_dir):
                 return (f"left the shared {design} bundle as it is, since it was published from {source}, not "
                         f"from {work_dir}; studio publish {design} --obj-dir {driver.obj_dir} shares this "
                         f"checkout instead")
+            # Two builds of one checkout can have the same last folder. A --workspace folder has no DAG of its own.
+            if built and os.path.isfile(os.path.join(driver.obj_dir, "hammer_dag.py")) \
+                    and os.path.realpath(built) != os.path.realpath(driver.obj_dir):
+                return (f"left the shared {design} bundle as it is, since it was published from {built}, not "
+                        f"from {driver.obj_dir}; studio publish {design} --obj-dir {driver.obj_dir} shares this "
+                        f"build instead")
         elif os.path.isfile(os.path.join(os.path.realpath(work_dir), STATE_FILE)):
             return None
         bundle = bundle_from_driver(driver, owner=pd_store.current_db_user())
