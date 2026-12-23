@@ -276,21 +276,36 @@ def main(argv) -> int:
     p.add_argument("--free", action="store_true",
                    help="free the build folder even though cancel has not run on another host the run used")
     a = p.parse_args(argv)
-    from hammer.vlsi import run_liveness
+    from hammer.vlsi import hammer_build_systems, run_liveness
 
     user = getpass.getuser()
     dags_folder, dags_src = sledgehammer_cli._dags_folder()
-    run_id, dag_id, folder = a.run_id, None, None
-    if a.obj_dir or a.top or not run_id:
-        _, obj_dir, dag_id, _, baked = sledgehammer_cli._find_build(a.obj_dir, a.top, user, dags_folder, dags_src)
-        folder = obj_dir if a.obj_dir else baked or obj_dir
+    run_id, dag_id, folder = a.run_id, None, a.obj_dir and os.path.abspath(a.obj_dir)
+    dag_file = os.path.join(folder or "", "hammer_dag.py")
+    workspace = bool(folder) and not os.path.exists(dag_file)  # Only the lock says whose run is in it.
+    held = {}
+    # A copied folder also has the lock of its original, which does not count.
+    if workspace or folder and hammer_build_systems._made_in(dag_file, folder):
+        lock = os.path.join(folder, run_liveness.RUN_LOCK_NAME)
+        held = {} if not workspace and run_liveness._other_owner(lock) else run_liveness.read_run_lock(lock)[1]
+    if not a.top and run_id in (None, held.get("run_id")) and _own(str(held.get("dag_id")), user):
+        dag_id = str(held["dag_id"])
+    elif a.top or not workspace and (folder or not run_id):
+        _, obj_dir, dag_id, _, baked = sledgehammer_cli._find_build(
+            None if workspace else folder, a.top, user, dags_folder, dags_src, quiet=workspace)
+        if not workspace or run_id and not _ours(held, dag_id, run_id):
+            folder = baked or obj_dir
+    elif run_id:
+        folder = None  # That run is not in this folder.
     if not run_id:
         held = run_liveness.read_run_lock(os.path.join(folder, run_liveness.RUN_LOCK_NAME))[1]
         if held.get("run_id"):
-            run_id, dag_id = str(held["run_id"]), str(held.get("dag_id") or dag_id)
+            run_id, named, dag_id = str(held["run_id"]), dag_id, str(held.get("dag_id") or dag_id)
             if not _own(dag_id, user):
                 sys.exit(f"[sledgehammer] {folder} is held by run {run_id} of {dag_id}, which is not one of your "
                          f"DAGs, so it is not yours to cancel.")
+            if workspace and named not in (None, dag_id):
+                sys.exit(f"[sledgehammer] {folder} is held by run {run_id} of {dag_id}, not by one of {named}.")
 
     got = _db("read", user, dag_id or "", run_id or "")
     if "error" in got:
@@ -298,20 +313,24 @@ def main(argv) -> int:
                  f"{got['error']}\n  Check the database with:  sledgehammer postgres show")
     runs = got.get("runs") or []
     if not run_id:
+        nobody = f"no run holds {folder}" if os.path.isdir(folder) else f"found no folder {folder}"
         if not runs:
-            print(f"[sledgehammer] no run holds {folder} and {dag_id} has no running or queued run; "
+            print(f"[sledgehammer] {nobody} and {f'{dag_id} has' if dag_id else 'you have'} no running or queued run; "
                   f"nothing to cancel.")
             return 0
-        if len(runs) > 1:
-            sys.exit("\n".join([f"[sledgehammer] {dag_id} has {len(runs)} running or queued runs:"]
-                               + [f"  {r['run_id']:44s} {r['state']}{_since(run_liveness, r)}" for r in runs]
+        if len(runs) > 1 or workspace:
+            head = (f"{nobody}. These runs of yours are running or queued; one that waits for its first stage holds "
+                    f"none yet:" if workspace else f"{dag_id} has {len(runs)} running or queued runs:")
+            sys.exit("\n".join([f"[sledgehammer] {head}"]
+                               + [f"  {r['run_id']:44s} {r['state']}{_since(run_liveness, r)}"
+                                  + (f", of {r['dag_id']}" if workspace else "") for r in runs]
                                + ["  Cancel one with:  sledgehammer cancel <run_id>"]))
     elif len(runs) > 1:
         sys.exit(f"[sledgehammer] more than one of your DAGs has a run {run_id}: "
                  f"{', '.join(r['dag_id'] for r in runs)}. Pick one with -t <design>.")
     elif not runs and not dag_id:
         sys.exit(f"[sledgehammer] none of your DAGs has a run {run_id} in the Airflow database; "
-                 f"list them with:  sledgehammer runs")
+                 f"list them with:  sledgehammer runs{sledgehammer_cli._own_hammer_hint()}")
     run = runs[0] if runs else None
     if run:
         dag_id, run_id = run["dag_id"], run["run_id"]

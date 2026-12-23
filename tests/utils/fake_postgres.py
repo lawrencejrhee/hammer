@@ -111,7 +111,7 @@ echo 'fake 2097152 1048576 1048576 50% /'
 """
 
 NOT_SYSTEM_TOOLS = {"initdb", "pg_ctl", "psql", "postgres", "pg_isready", "createdb",
-                    "conda", "mamba", "micromamba", "gpg"}
+                    "conda", "mamba", "micromamba", "gpg", "uv"}
 
 
 def executable(path: Path, text: str) -> Path:
@@ -122,7 +122,7 @@ def executable(path: Path, text: str) -> Path:
 
 
 def system_tools(directory: Path) -> str:
-    """A PATH entry linking every system command except Postgres, conda and gpg, so a real one here never answers."""
+    """A PATH entry linking every system command except Postgres, conda, gpg and uv: a real one here never answers."""
     directory.mkdir(parents=True, exist_ok=True)
     for src_dir in ("/usr/bin", "/bin"):
         for name in sorted(os.listdir(src_dir)):

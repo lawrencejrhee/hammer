@@ -97,9 +97,11 @@ class TestSameNameBuilds:
         self._builds(cli)
         assert cli.run("syn", "--obj_dir", str(cli.tmp / "asap7" / "gcd")) == "sledgehammer_gcd_u"
 
-    def test_obj_dir_without_its_own_dag_still_triggers(self, cli) -> None:
+    def test_obj_dir_without_its_own_dag_is_not_served_by_another(self, cli) -> None:
         self._builds(cli)
-        assert cli.run("syn", "--obj_dir", str(cli.tmp / "workspace" / "gcd")) == "sledgehammer_gcd_u"
+        with pytest.raises(SystemExit, match="registered for .*asap7/gcd, not .*workspace/gcd"):
+            cli.run("syn", "--obj_dir", str(cli.tmp / "workspace" / "gcd"))
+        assert not any(c[:2] == ("dags", "trigger") for c in cli.calls)
 
 
 class TestNoMakeProbe:
@@ -126,4 +128,5 @@ class TestNoMakeProbe:
         monkeypatch.delenv("OBJ_DIR", raising=False)
         (cli.vlsi / "build" / "Top").mkdir(parents=True)
         cli.register("Top", cli.tmp / "elsewhere" / "Top")
-        assert cli.run("syn") == "sledgehammer_Top_u"
+        with pytest.raises(SystemExit, match="registered for .*elsewhere/Top, not .*vlsi/build/Top"):
+            cli.run("syn")

@@ -488,8 +488,9 @@ def _cmd_make_dag(args: argparse.Namespace) -> int:
         print(f"No DAG was generated for '{design}':\n{e}", file=sys.stderr)
         return 1
     except ModuleNotFoundError as e:
+        from hammer.shell.sledgehammer_cli import plugin_line
         print(f"No DAG was generated for '{design}': {e}, on the Python in {sys.prefix}. If that lacks a plugin\n"
-              f"which you installed in your own environment, run sledgehammer setup there again.", file=sys.stderr)
+              f"which your own environment has, install it there too, with: {plugin_line()}", file=sys.stderr)
         return 1
     finally:
         sys.argv[0] = saved_argv0

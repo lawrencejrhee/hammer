@@ -1,9 +1,10 @@
+import getpass
 import os
 import sys
 
 import pytest
 
-from hammer.shell import sledgehammer_cli
+from hammer.shell import sledgehammer_cancel, sledgehammer_cli
 
 
 def _fake_venv(bindir, airflow=True):
@@ -111,16 +112,20 @@ class TestDelegation:
         assert sledgehammer_cli.DELEGATED_ENV not in os.environ
         assert "could not hand off" in capsys.readouterr().err
 
-    def test_hands_off_to_the_checkout_the_cwd_is_in(self, tmp_path, monkeypatch, hand_off) -> None:
-        linked = _fake_checkout(tmp_path / "linked")
-        cy = _fake_checkout(tmp_path / "cy" / "vlsi" / "hammer")
-        (tmp_path / "cy" / "vlsi" / "build" / "x").mkdir(parents=True)
-        monkeypatch.chdir(tmp_path / "cy" / "vlsi" / "build" / "x")
-        monkeypatch.setattr(sledgehammer_cli, "REPO", str(linked))
-        monkeypatch.setattr(sledgehammer_cli.sys, "prefix", str(linked / ".venv"))
-        with pytest.raises(_Execd):
+    @pytest.mark.parametrize("python", ["its own venv", "the environment that pip installed it in"])
+    def test_a_checkout_around_the_cwd_never_takes_over(self, tmp_path, monkeypatch, hand_off, python) -> None:
+        sourced = _fake_checkout(tmp_path / "sourced")
+        _fake_checkout(tmp_path / "cy" / "vlsi" / "hammer")
+        monkeypatch.chdir(tmp_path / "cy" / "vlsi")
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(sourced))
+        monkeypatch.setattr(sledgehammer_cli.sys, "prefix",
+                            str(sourced / ".venv" if python == "its own venv" else tmp_path / "conda"))
+        try:
             sledgehammer_cli._delegate_to_checkout_venv()
-        assert hand_off[0][0] == os.path.join(os.path.realpath(cy), ".venv", "bin", "sledgehammer")
+        except _Execd:
+            pass
+        assert [path for path, _, _ in hand_off] == \
+            ([] if python == "its own venv" else [str(sourced / ".venv" / "bin" / "sledgehammer")])
 
     def test_main_hands_off_first(self, tmp_path, monkeypatch, hand_off) -> None:
         monkeypatch.setattr(sledgehammer_cli, "REPO", str(_fake_checkout(tmp_path / "repo")))
@@ -210,6 +215,95 @@ class TestCheckoutForCwd:
         assert self._picked() == os.path.realpath(self.repo)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership, permissions and make")
+class TestProjectWithItsOwnHammer:
+    @pytest.fixture(params=["its own", "none", "the one that runs"])
+    def vlsi(self, request, tmp_path, monkeypatch):
+        """The vlsi folder of a project with a checkout of its own, with none, or with the very one that runs."""
+        _confine_lookup(tmp_path, monkeypatch)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path / "airflow"))
+        vlsi = tmp_path / "my chip" / "vlsi"
+        vlsi.mkdir(parents=True)
+        repo = _fake_checkout(tmp_path / "sourced" if request.param != "the one that runs" else vlsi / "hammer")
+        if request.param == "its own":
+            _fake_checkout(vlsi / "hammer")
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(repo))
+        monkeypatch.chdir(vlsi)
+        return request.param
+
+    @staticmethod
+    def _named(tmp_path, text) -> bool:
+        return f"start with: cd '{os.path.realpath(tmp_path)}/my chip/vlsi/hammer' && source ./venv.sh" in "".join(text)
+
+    @pytest.mark.parametrize("flags", [[], ["-t", "Top"]])
+    def test_a_design_that_is_not_registered_names_what_to_source(self, vlsi, tmp_path, flags) -> None:
+        with pytest.raises(SystemExit) as e:
+            sledgehammer_cli._cmd_run(["syn", *flags])
+        assert "sledgehammer buildfile" in str(e.value)
+        assert self._named(tmp_path, str(e.value)) == (vlsi == "its own")
+
+    @pytest.mark.parametrize("make_fails", [False, True])
+    def test_buildfile_ends_with_it(self, vlsi, tmp_path, monkeypatch, capfd, make_fails) -> None:
+        with open("Makefile", "w") as f:
+            f.write(f"buildfile:\n\t@{'false' if make_fails else 'true'}\n")
+        monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda: None)
+        monkeypatch.setattr(sledgehammer_cli.sys, "argv", ["sledgehammer", "buildfile"])
+        assert (sledgehammer_cli.main() != 0) == make_fails
+        assert self._named(tmp_path, capfd.readouterr().out.splitlines()[-2:]) == (vlsi == "its own")
+
+    @pytest.mark.parametrize("args", [["status"], ["runs"], ["status", "--design", "Top"], ["cancel", "cli_1"], []])
+    def test_so_does_what_shows_no_run_or_starts_the_server(self, vlsi, tmp_path, monkeypatch, capsys, args) -> None:
+        def airflow(*args, capture=True):
+            return (0, "dag_id\n", "") if args[1] == "list" else (1, "", "'x' does not exist in 'dag' table")
+
+        monkeypatch.setattr(sledgehammer_cli, "_airflow", airflow)
+        monkeypatch.setattr(sledgehammer_cancel, "_db", lambda *args: {"runs": []})
+        monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda: None)
+        monkeypatch.setattr(sledgehammer_cli, "_load_secrets", lambda: None)
+        monkeypatch.setenv("SLEDGE_DRYRUN", "1")
+        monkeypatch.setattr(sledgehammer_cli.sys, "argv", ["sledgehammer", *args])
+        try:
+            sledgehammer_cli.main()
+        except SystemExit as e:
+            print(e.code)
+        assert self._named(tmp_path, capsys.readouterr().out) == (vlsi == "its own")
+
+    def test_runs_that_are_listed_come_without_it(self, vlsi, tmp_path, monkeypatch, capsys) -> None:
+        dag = f"sledgehammer_Top_{getpass.getuser()}"
+        monkeypatch.setattr(sledgehammer_cli, "_airflow", lambda *args, capture=True: (
+            0, f"dag_id\n{dag}\n" if args[1] == "list" else f"dag_id run_id state\n{dag} cli_1 success\n", ""))
+        assert sledgehammer_cli._cmd_status([], list_only=True) == 0
+        out = capsys.readouterr().out
+        assert "cli_1" in out and not self._named(tmp_path, out)
+
+    def test_a_copy_without_airflow_names_it(self, vlsi, tmp_path) -> None:
+        with pytest.raises(SystemExit) as e:
+            sledgehammer_cli._no_airflow_exit()
+        assert self._named(tmp_path, str(e.value)) == (vlsi == "its own")
+
+    @pytest.mark.parametrize("folder, named", [("chips/adder", False), ("hammer/e2e", True)])
+    def test_of_two_checkouts_side_by_side_only_the_one_you_are_in_counts(self, tmp_path, monkeypatch, folder,
+                                                                          named) -> None:
+        _confine_lookup(tmp_path, monkeypatch)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        _fake_checkout(tmp_path / "me" / "hammer")
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(_fake_checkout(tmp_path / "me" / "sourced")))
+        (tmp_path / "me" / folder).mkdir(parents=True)
+        monkeypatch.chdir(tmp_path / "me" / folder)
+        assert ("me/hammer && source ./venv.sh" in sledgehammer_cli._own_hammer_hint()) == named
+
+    def test_a_link_to_the_one_that_runs_is_that_one(self, tmp_path, monkeypatch) -> None:
+        _confine_lookup(tmp_path, monkeypatch)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        repo = _fake_checkout(tmp_path / "sourced")
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(repo))
+        (tmp_path / "chip" / "vlsi").mkdir(parents=True)
+        (tmp_path / "chip" / "vlsi" / "hammer").symlink_to(repo)
+        monkeypatch.chdir(tmp_path / "chip" / "vlsi")
+        assert sledgehammer_cli._own_hammer_hint() == ""
+
+
 class TestCopyInfo:
     def test_help_names_the_copy(self, tmp_path, monkeypatch, capsys) -> None:
         monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path))
@@ -220,7 +314,7 @@ class TestCopyInfo:
 
     def test_missing_airflow_exits_with_a_hint(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr(sledgehammer_cli, "_venv_bin", lambda name: str(tmp_path / "bin" / name))
-        with pytest.raises(SystemExit, match="type -a sledgehammer") as e:
+        with pytest.raises(SystemExit, match="source its venv.sh first") as e:
             sledgehammer_cli._airflow("version")
         assert sys.executable in str(e.value)
 
@@ -231,7 +325,7 @@ class TestCopyInfo:
         monkeypatch.delenv("SLEDGE_DRYRUN", raising=False)
         monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path))
         monkeypatch.setattr(sledgehammer_cli.sys, "argv", ["sledgehammer", "dags", "list"])
-        with pytest.raises(SystemExit, match="type -a sledgehammer"):
+        with pytest.raises(SystemExit, match="source its venv.sh first"):
             sledgehammer_cli.main()
 
     @pytest.mark.parametrize("argv", [["status"], ["par-Foo"]])

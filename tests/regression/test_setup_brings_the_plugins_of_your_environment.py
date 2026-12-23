@@ -78,8 +78,8 @@ def test_a_plugin_next_to_the_checkout_that_you_have_too_is_installed_once(tmp_p
 
 @pytest.fixture
 def by_link(tmp_path, tools):
-    """Setup was typed in "env", which gets its plugin afterwards, and is now typed through the link that it made in a
-    shell whose python3 is another one, "shell"."""
+    """Setup was typed in "env", which gets its plugin afterwards, and is now typed as the command in .venv, in a shell
+    whose python3 is another one, "shell"."""
     box = pip_setup.Box(tmp_path, tools)
     assert box.run("setup").returncode == 0
     box.log.unlink()
@@ -90,21 +90,29 @@ def by_link(tmp_path, tools):
     return box, f"hammer-fake16-plugin 1.0 {_plugin(tmp_path / 'env' / 'plugin')}"
 
 
-@pytest.mark.parametrize("shell", [{}, {"CONDA_DEFAULT_ENV": "base"}, {"VIRTUAL_ENV": "{venv}", "PATH": "{venv}/bin:"}],
-                         ids=["none", "only-conda's-base", "the-checkout's-own"])
+SOURCED = {"VIRTUAL_ENV": "{venv}", "PATH": "{venv}/bin:"}
+
+
+def _filled(box, shell):
+    shell = {name: value.format(venv=box.venv) for name, value in shell.items()}
+    return {**shell, "PATH": shell.get("PATH", "") + box.env["PATH"]}
+
+
+@pytest.mark.parametrize("shell", [{}, {"CONDA_DEFAULT_ENV": "base"}, SOURCED,
+                                   {"CONDA_DEFAULT_ENV": "base", **SOURCED}],
+                         ids=["none", "only-conda's-base", "the-checkout's-own", "the-checkout's-own-in-base"])
 def test_with_no_environment_active_the_plugins_are_those_of_the_setup_before(by_link, shell) -> None:
     box, in_env = by_link
-    shell = {name: value.format(venv=box.venv) for name, value in shell.items()}
-    if "PATH" in shell:
-        shell["PATH"] += box.env["PATH"]
-    said, installed = _setup(box, in_env, **shell)
+    said, installed = _setup(box, in_env, **_filled(box, shell))
     assert installed == [f"{box.tmp}/env/plugin"] and f"installing plugin, which {box.tmp}/env/bin/python has" in said
 
 
-@pytest.mark.parametrize("shell", [{"VIRTUAL_ENV": "/some/env"}, {"CONDA_DEFAULT_ENV": "chip"}], ids=["venv", "conda"])
+@pytest.mark.parametrize("shell", [{"VIRTUAL_ENV": "/some/env"}, {"CONDA_DEFAULT_ENV": "chip"},
+                                   {"CONDA_DEFAULT_ENV": "chip", **SOURCED}],
+                         ids=["venv", "conda", "conda-and-venv.sh-sourced"])
 def test_the_environment_that_is_active_counts_from_then_on(by_link, shell) -> None:
     box, in_env = by_link
-    assert _setup(box, in_env, **shell)[1] == [f"{box.tmp}/shell/plugin"]
+    assert _setup(box, in_env, **_filled(box, shell))[1] == [f"{box.tmp}/shell/plugin"]
     box.log.unlink()
     assert _setup(box, in_env)[1] == [f"{box.tmp}/shell/plugin"]
 
@@ -223,5 +231,5 @@ def test_a_buildfile_that_fails_says_how_a_plugin_gets_into_the_venv(tmp_path, m
     monkeypatch.delenv("SLEDGE_DRYRUN", raising=False)
     assert sledgehammer_cli._cmd_buildfile([]) != 0
     err = capsys.readouterr().err
-    assert os.path.dirname(os.path.dirname(sys.executable)) in err and "run sledgehammer setup" in err
-    assert command.format(python=sys.executable) in err
+    assert os.path.dirname(os.path.dirname(sys.executable)) in err
+    assert command.format(python=sys.executable) + " <the plugin's folder>\n" in err

@@ -6,6 +6,7 @@
 from .driver import HammerDriver
 from hammer.config.config_src import STAGE_CONFIG_STAGES
 
+import contextlib
 import getpass
 import os
 import datetime
@@ -13,9 +14,10 @@ import shutil
 import hashlib
 import json
 import re
+import shlex
 import sys
 import textwrap
-from typing import List, Dict, Tuple, Callable, Optional
+from typing import Any, List, Dict, Tuple, Callable, Optional
 
 #import pdb
 #pdb.set_trace()
@@ -595,6 +597,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
 
 def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], None],
                       proj_confs_by_tools=None, default_tools=None) -> dict:
+    _take_over_from_another_hammer(driver)
     # Emit hammer.d as well. Choosing the DAG should add a way to run the flow,
     # not take one away: projects document `make syn`, `make par-<block>` and
     # the redo- targets, and those come from the makefile include. Both
@@ -1655,6 +1658,89 @@ def _preserve_hand_edits(dag_file: str, new_text: str) -> None:
     print(f"        {backup}")
     print(f"      Re-apply anything you still need from it.")
     print("=" * 72)
+
+
+def _take_over_from_another_hammer(driver: HammerDriver) -> None:
+    """Say which other Hammer made this folder's DAG, if one did. Exit while a run of that DAG may go on, as the rest of
+    the run would then use this Hammer."""
+    from hammer.shell import sledgehammer_cli
+    obj_dir = os.path.realpath(driver.obj_dir)
+    dag_file = os.path.join(obj_dir, "hammer_dag.py")
+    python = sledgehammer_cli._other_python(dag_file)
+    if not python or not _made_in(dag_file, obj_dir):
+        return
+    other, problem = sledgehammer_cli._made_with(python)
+    if other or problem == sledgehammer_cli.NO_START:
+        held, verdict = _run_in(obj_dir, dag_file)
+        if verdict:
+            sys.exit(_wait_for_the_run(obj_dir, held, verdict, other, python))
+    if other:
+        print(f"NOTE: this build's DAG was made by the Hammer in {other} before.\n"
+              f"  To go back to that one later, delete {obj_dir}/hammer.d first.", flush=True)
+
+
+def _wait_for_the_run(obj_dir: str, held: dict, verdict, other: Optional[str], python: str) -> str:
+    """Why this folder's DAG is not made again during a run on another Hammer, and how to end that run."""
+    from hammer.shell import sledgehammer_cancel, sledgehammer_cli
+    from hammer.vlsi import run_liveness
+    lock = os.path.join(obj_dir, run_liveness.RUN_LOCK_NAME)
+    owner, host = run_liveness._other_owner(lock), held.get("host")
+    there = f" on {host}" if host not in (None, run_liveness.this_host()) else ""
+    sure = verdict.kind == run_liveness.LIVE or verdict.processes
+    uses = f"the Hammer in {other}" if other else f"{python}, {sledgehammer_cli.NO_START}"
+    text = (f"[sledgehammer] a run of {held['dag_id']}{' has not' if sure else f'{there} may not have'} ended, "
+            f"and it uses {uses}.\n"
+            "  The DAG is not made again now, as the rest of that run would then use this Hammer.\n"
+            "  Wait until it has ended")
+    if owner:
+        text += f". Only {owner} can stop it."
+    elif not sledgehammer_cancel._own(held["dag_id"], getpass.getuser()):
+        text += ", or stop it in Airflow."
+    else:
+        where, typed = "", [f"sledgehammer cancel {held.get('run_id') or ''} --obj_dir {shlex.quote(obj_dir)}"]
+        if verdict.activity is None:  # Not in this terminal's Airflow database, so in the other Hammer's, if in any.
+            where = there
+            if other and all(os.path.isfile(os.path.join(other, name)) for name in (
+                    "venv.sh", ".venv/bin/activate", "hammer/shell/sledgehammer_cancel.py")):
+                where = f" in a new terminal{there}"
+                typed.insert(0, f"source {shlex.quote(os.path.join(other, 'venv.sh'))}")
+        text += f", or stop it by typing{where}:" + "".join(f"\n    {line}" for line in typed)
+    if not sure:
+        text += f"\n  If nothing of it runs any more, remove its lock and then build again:\n    rm {shlex.quote(lock)}"
+    return text
+
+
+def _made_in(dag_file: str, obj_dir: str) -> bool:
+    """Whether this DAG was made in this folder, which can have another path through a second mount."""
+    from hammer.shell import sledgehammer_cli
+    with contextlib.suppress(OSError):
+        return os.path.samefile(sledgehammer_cli._dag_obj_dir(dag_file) or "", obj_dir)
+    return False
+
+
+def _run_in(obj_dir: str, dag_file: str) -> Tuple[dict, Optional[Any]]:
+    """What the lock says about a run of this folder's DAG, and the verdict on that run while it may go on, else None. A
+    copied folder has the DAG and the lock of the one it was copied from."""
+    from hammer.vlsi import run_liveness
+    lock = os.path.join(obj_dir, run_liveness.RUN_LOCK_NAME)
+    held = run_liveness.read_run_lock(lock)[1]
+    dag_id, run_id, host = held.get("dag_id"), held.get("run_id"), held.get("host")
+    try:
+        with open(dag_file) as f:
+            if not dag_id or f"\n    dag_id='{dag_id}',\n" not in f.read() or not _made_in(dag_file, obj_dir):
+                return held, None
+    except (OSError, UnicodeDecodeError):
+        return held, None
+    # A killed run leaves its lock behind, and between two stages a run has no process. Airflow's database knows more.
+    verdict = run_liveness.run_verdict(dag_id, run_id, host)
+    if verdict.kind == run_liveness.UNKNOWN and host in (None, run_liveness.this_host()):
+        with contextlib.suppress(ImportError):
+            # While it does not answer, a run without a process is over. Those on another host cannot be seen from here.
+            processes = run_liveness.local_run_processes(dag_id, run_id)
+            verdict = verdict._replace(kind=run_liveness.BUSY if processes else run_liveness.STALE, processes=processes)
+    # Nor can those of another user.
+    over = (run_liveness.FINISHED,) if run_liveness._other_owner(lock) else run_liveness.TAKEOVER
+    return held, None if verdict.kind in over else verdict
 
 
 def _link_dag_into_dags_folder(driver, dag_file: str, dag_id: str) -> None:

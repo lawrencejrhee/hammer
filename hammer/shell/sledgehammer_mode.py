@@ -412,12 +412,12 @@ def _finished(build: Build, mode: str) -> List[str]:
 
 def _has_dag(build: Build) -> bool:
     """Whether the last buildfile also made this user's DAG and registered it; in the other modes it makes none. One
-    that another Python made does not count when stages on that Python get no cache."""
+    that another checkout's Hammer made does not count, nor one on another Python where stages get no cache."""
     dag = os.path.join(build.obj_dir, "hammer_dag.py")
     folder, _ = sledgehammer_cli._dags_folder()
     python = sledgehammer_cli._other_python(dag)
     return _time(dag) >= _time(os.path.join(build.obj_dir, "hammer.d")) and os.path.isdir(folder) \
-        and not (python and sledgehammer_cli._no_cache_on(python)) \
+        and not (python and any(sledgehammer_cli._made_with(python))) \
         and any(os.path.realpath(entry.path) == os.path.realpath(dag) for entry in os.scandir(folder)
                 # vlsi.core.airflow_dag_id gives a DAG a name without its user.
                 if entry.name.endswith(f"_{getpass.getuser()}.py") or not entry.name.startswith("sledgehammer_"))

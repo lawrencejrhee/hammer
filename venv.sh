@@ -12,11 +12,29 @@ unset _sledge_src
 export PATH="$HOME/pg_local/usr/bin:$HOME/.local/bin:$PATH"
 
 if [ ! -f "$_sledge_repo/.venv/bin/activate" ]; then
-    echo "[sledge] no venv at $_sledge_repo/.venv; run 'sledgehammer setup', or scripts/uv_setup.sh to use uv" >&2
+    # AIRFLOW_HOME stays set after deactivate, which takes the command away.
+    if [ "$(command -v sledgehammer)" -ef "${AIRFLOW_HOME:-/nonexistent}/.venv/bin/sledgehammer" ]; then
+        echo "[sledge] no venv at $_sledge_repo/.venv. To make it, type:" >&2
+    else
+        echo "[sledge] no venv at $_sledge_repo/.venv. To make it, type, in a Python environment of your own:" >&2
+        echo "         pip install -e $(printf %q "$_sledge_repo")" >&2
+    fi
+    echo "         cd $(printf %q "$_sledge_repo") && sledgehammer setup" >&2
+    echo "         To use uv instead of pip, run scripts/uv_setup.sh there." >&2
     unset _sledge_repo
     return 1
 fi
+unset VIRTUAL_ENV
 source "$_sledge_repo/.venv/bin/activate"
+if [ -n "${VIRTUAL_ENV:-}" ] && [ ! "$VIRTUAL_ENV" -ef "$_sledge_repo/.venv" ]; then
+    echo "[sledge] $_sledge_repo/.venv was made for ${VIRTUAL_ENV%/.venv}, so this folder was copied or" >&2
+    echo "         renamed since. Delete that .venv and run setup again." >&2
+    deactivate
+    unset _sledge_repo
+    return 1
+fi
+# The sledgehammer() that an older setup wrote into ~/.bashrc would run instead of this checkout's command.
+case "$(typeset -f sledgehammer 2>/dev/null || :)" in *airflow-standalone-ldap.py*) unset -f sledgehammer ;; esac
 
 # Set AIRFLOW_HOME to this checkout (Hammer root)
 export AIRFLOW_HOME="$_sledge_repo"
@@ -88,7 +106,8 @@ fi
 
 # Preflight: if psycopg2 still cannot load, explain why in one screen instead
 # of letting airflow die in a 30-line traceback ending at the real cause.
-if ! python3 -c "import psycopg2" >/dev/null 2>&1; then
+# A Hammer without Airflow needs no psycopg2.
+if [ -x "$VIRTUAL_ENV/bin/airflow" ] && ! python3 -c "import psycopg2" >/dev/null 2>&1; then
     _sledge_err=$(python3 -c "import psycopg2" 2>&1 | tail -1)
     echo "[sledge] WARNING: psycopg2 cannot load; airflow and studio will fail." >&2
     echo "         $_sledge_err" >&2

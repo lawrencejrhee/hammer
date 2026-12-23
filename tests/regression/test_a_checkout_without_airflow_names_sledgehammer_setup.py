@@ -26,7 +26,7 @@ def _launch(tmp_path, tools, *args, box=None):
 
 def test_launching_before_setup_names_the_command_that_sets_up(tmp_path, tools) -> None:
     said = _launch(tmp_path, tools, "lite")
-    assert "no venv at" in said and "sledgehammer setup" in said
+    assert "no venv at" in said and f"cd {tmp_path}/vlsi/checkout && sledgehammer setup\n" in said
 
 
 @pytest.mark.parametrize("python_is_gone", [False, True], ids=["setup-stopped-early", "its-python-is-gone"])
@@ -37,7 +37,8 @@ def test_launching_with_a_venv_that_is_not_complete_names_it_too(tmp_path, tools
         (box.venv / "bin" / "python").unlink()
         (box.venv / "bin" / "python").symlink_to(tmp_path / "gone")
     said = _launch(tmp_path, tools, "lite", box=box)
-    assert f"{box.venv} is not complete" in said and "Run sledgehammer setup again" in said
+    assert f"{box.venv} is not complete" in said
+    assert f"Run this again: cd {box.checkout} && sledgehammer setup\n" in said
 
 
 def test_an_airflow_command_before_setup_names_the_command_that_sets_up(tmp_path, tools) -> None:
@@ -47,7 +48,7 @@ def test_an_airflow_command_before_setup_names_the_command_that_sets_up(tmp_path
 @pytest.mark.parametrize("args", [["syn", "-t", "Top"], ["syn"]], ids=["no-dag", "no-build"])
 def test_a_run_before_setup_names_setup_after_buildfile(tmp_path, tools, args) -> None:
     said = _launch(tmp_path, tools, *args)
-    assert said.index("sledgehammer buildfile") < said.index("Before that, run: sledgehammer setup")
+    assert said.index("sledgehammer buildfile") < said.index(f"Before that, run: cd {tmp_path}/vlsi/checkout && ")
 
 
 def test_a_missing_slang_names_the_command_that_fetches_it() -> None:

@@ -87,6 +87,8 @@ def test_pressing_enter_throughout_sets_up_postgres_and_secrets_for_it(tmp_path,
     assert written["SLEDGE_PG_DIR"] == str(root)
     assert f"schema alice@localhost:{_port(root)}/sledgehammer_studio" in fake_postgres.calls(log, "schema")
     assert password not in out
+    assert "\nSetup complete. Type this first in every terminal, this one too:\n" \
+        f"    source {tmp_path}/checkout/venv.sh\n" in out
 
 
 def test_postgres_installs_through_a_package_manager_the_cleanup_took_off_path(tmp_path, tools) -> None:
@@ -113,6 +115,9 @@ def test_no_to_both_questions_makes_neither(tmp_path, tools, no) -> None:
     out, written, log, root = _install(tmp_path, tools, answers=f"{no}\n{no}\n\n\n\n\npw\npw\n")
     assert "skipped. Create one later" in out and "skipped. Airflow won't start until these exist." in out
     assert written == {} and fake_postgres.calls(log, "initdb") == []
+    end = out.split("=== done ===\n")[1]
+    assert end.startswith("Type this first in every terminal, this one too:\n") and "has no database yet" in end
+    assert "Setup complete" not in out
 
 
 def test_a_gpg_that_the_cleanup_took_off_path_encrypts_the_secrets(tmp_path, tools) -> None:

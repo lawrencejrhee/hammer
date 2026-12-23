@@ -71,7 +71,7 @@ def test_a_plugin_that_this_python_lacks_is_named_with_what_to_do(tmp_path, monk
     monkeypatch.chdir(tmp_path)
     assert _make_dag(tmp_path, repo) == 1
     err = capsys.readouterr().err
-    assert "hammer.technology.missing" in err and sys.prefix in err and "run sledgehammer setup" in err
+    assert "hammer.technology.missing" in err and sys.prefix in err and " -e <the plugin's folder>" in err
 
 
 def test_missing_driver_fails_before_generating(tmp_path, monkeypatch, capsys) -> None:

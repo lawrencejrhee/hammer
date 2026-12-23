@@ -69,6 +69,14 @@ def _no_developer_stack_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_developer_build(monkeypatch):
+    """Keep a developer's own build, registered designs and secrets out of the CLIs under test, which could run them."""
+    for name in ("OBJ_DIR", "HAMMER_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER", "AIRFLOW_CONFIG",
+                 "SLEDGE_SECRETS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_remembered_cache_outage(monkeypatch):
     """Each test starts with no cache server remembered as down."""
     from hammer.vlsi import pd_store

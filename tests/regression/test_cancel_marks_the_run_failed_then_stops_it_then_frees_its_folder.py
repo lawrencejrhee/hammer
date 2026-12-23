@@ -1,6 +1,8 @@
 import getpass
 import json
 import os
+import re
+import shutil
 import signal
 import sys
 import types
@@ -105,8 +107,9 @@ def world(tmp_path, monkeypatch):
     vlsi = tmp_path / "vlsi"
     w.obj = vlsi / "build" / "Top"
     w.obj.mkdir(parents=True)
+    (w.obj / "hammer_dag.py").write_text(f'OBJ_DIR = "{w.obj}"\n')
     w.dag_file = dags / f"{DAG}.py"
-    w.dag_file.write_text(f'OBJ_DIR = "{w.obj}"\n')
+    w.dag_file.symlink_to(w.obj / "hammer_dag.py")
     monkeypatch.chdir(vlsi)
     monkeypatch.setattr(sledgehammer_cli, "_dags_folder", lambda: (str(dags), "test"))
     w.lock = w.obj / ".sledgehammer-run.lock"
@@ -374,9 +377,12 @@ class TestRefusals:
 
 
 class TestTarget:
-    def test_the_lock_holder_is_the_default(self, world) -> None:
-        world.cancel("--yes")
-        assert world.events[0] == ("db", "read", "alice", DAG, "old")
+    @pytest.mark.parametrize("dag_id", [DAG, "sledgehammer_before_alice"])
+    def test_the_lock_holder_is_the_default(self, world, dag_id) -> None:
+        world.hold(dag_id=dag_id)
+        world.runs = [_run(dag_id=dag_id)]
+        assert world.cancel("--yes") == 0
+        assert world.events[0] == ("db", "read", "alice", dag_id, "old") and not world.lock.exists()
 
     def test_a_lock_held_by_another_users_dag_is_refused(self, world) -> None:
         world.hold(dag_id="sledgehammer_Top_bob")
@@ -386,10 +392,11 @@ class TestTarget:
                                   f"is not one of your DAGs, so it is not yours to cancel.")
         assert world.events == []
 
-    def test_without_a_lock_the_dags_only_active_run_is_cancelled(self, world) -> None:
+    @pytest.mark.parametrize("folder", [[], ["--obj_dir", "build/Top"]])
+    def test_without_a_lock_the_dags_only_active_run_is_cancelled(self, world, folder) -> None:
         world.lock.unlink()
         world.runs = [_run(run_id="cli_2")]
-        world.cancel("--yes")
+        assert world.cancel(*folder, "--yes") == 0
         assert world.events[:2] == [("db", "read", "alice", DAG, ""), ("db", "fail", DAG, "cli_2")]
 
     def test_without_a_lock_several_active_runs_are_listed(self, world) -> None:
@@ -427,7 +434,7 @@ class TestTarget:
 
     def test_a_run_id_in_two_of_my_dags_needs_the_design(self, world) -> None:
         world.runs = [_run(), _run(dag_id="sledgehammer_Other_alice")]
-        with pytest.raises(SystemExit, match="more than one of your DAGs has a run old: sledgehammer_Top_alice, "
+        with pytest.raises(SystemExit, match=f"more than one of your DAGs has a run old: {DAG}, "
                                              "sledgehammer_Other_alice. Pick one with -t <design>."):
             world.cancel("old", "--yes")
 
@@ -435,14 +442,132 @@ class TestTarget:
         world.cancel("old", "-t", "Top", "--yes")
         assert world.events[0] == ("db", "read", "alice", DAG, "old")
 
-    def test_an_obj_dir_names_the_folder_even_when_the_dag_builds_elsewhere(self, world, tmp_path) -> None:
+    @pytest.mark.parametrize("server_of", [None, "bob"])
+    @pytest.mark.parametrize("run_id", [[], ["ws1"]])
+    def test_an_obj_dir_names_the_folder_even_when_the_dag_builds_elsewhere(self, world, tmp_path, monkeypatch,
+                                                                            capsys, run_id, server_of) -> None:
+        monkeypatch.setattr(run_liveness, "_other_owner", lambda lock: server_of)
         ws = tmp_path / "ws" / "Top"
         ws.mkdir(parents=True)
+        monkeypatch.chdir(ws.parent)
         (ws / ".sledgehammer-run.lock").write_text(json.dumps({"dag_id": DAG, "run_id": "ws1", "user": "alice"}))
         world.runs = [_run(run_id="ws1", tasks=[])]
-        assert world.cancel("--obj_dir", str(ws), "--yes") == 0
+        assert world.cancel(*run_id, "--obj_dir", "Top" if run_id else str(ws), "--yes") == 0
         assert world.events == [("db", "read", "alice", DAG, "ws1"), ("db", "fail", DAG, "ws1"), ("release",)]
+        assert f"freed {ws}\n" in capsys.readouterr().out
         assert not (ws / ".sledgehammer-run.lock").exists() and world.lock.exists()
+
+    @pytest.mark.parametrize("dag_id", [DAG, "sledgehammer_before_alice"])
+    @pytest.mark.parametrize("run_id", [[], ["old"]])
+    def test_a_build_that_is_not_registered_here_goes_by_the_lock_in_its_folder(self, world, tmp_path, run_id,
+                                                                                dag_id) -> None:
+        world.dag_file.unlink()
+        world.hold(dag_id=dag_id)
+        world.runs = [_run(dag_id=dag_id)]
+        (tmp_path / "mount").symlink_to(tmp_path / "vlsi")
+        assert world.cancel(*run_id, "--obj_dir", str(tmp_path / "mount" / "build" / "Top"), "--yes") == 0
+        assert world.events[:2] == [("db", "read", "alice", dag_id, "old"), ("db", "fail", dag_id, "old")]
+        assert not world.lock.exists()
+
+    @pytest.mark.parametrize("run_id", [[], ["old"]])
+    @pytest.mark.parametrize("held", [False, True])
+    def test_a_copy_of_a_folder_does_not_stand_for_the_run_of_the_original(self, world, tmp_path, held,
+                                                                           run_id) -> None:
+        copy = tmp_path / "copy" / "build" / "Top"
+        shutil.copytree(world.obj, copy)
+        if not held:  # The run has given the folder back, and its last tasks go on.
+            world.lock.unlink()
+        with pytest.raises(SystemExit, match=re.escape(str(copy))):
+            world.cancel(*run_id, "--obj_dir", str(copy), "--yes")
+        assert world.events == [] and (copy / ".sledgehammer-run.lock").exists() and world.lock.exists() == held
+
+    def test_a_build_of_a_user_whose_name_ends_in_mine_is_left_alone(self, world, monkeypatch) -> None:
+        world.dag_file.unlink()
+        world.hold(dag_id="sledgehammer_Top_x_alice")
+        monkeypatch.setattr(run_liveness, "_other_owner", lambda lock: "x_alice")
+        with pytest.raises(SystemExit):
+            world.cancel("--obj_dir", str(world.obj), "--yes")
+        assert world.events == [] and world.lock.exists()
+
+    @pytest.mark.parametrize("workspace", [False, True])
+    @pytest.mark.parametrize("run_id", [[], ["old"]])
+    def test_a_design_that_does_not_go_with_the_folder_stops_nothing_in_it(self, world, tmp_path, capsys, run_id,
+                                                                           workspace) -> None:
+        folder, other = world.obj, tmp_path / "other" / "Other"
+        if workspace:
+            folder = tmp_path / "ws" / "Top"
+            folder.mkdir(parents=True)
+            shutil.move(str(world.lock), str(folder))
+        other.mkdir(parents=True)
+        (other / "hammer_dag.py").write_text(f'OBJ_DIR = "{other}"\n')
+        (world.dag_file.parent / "sledgehammer_Other_alice.py").symlink_to(other / "hammer_dag.py")
+        mine, world.runs = world.runs, []
+        with pytest.raises(SystemExit) as err:
+            world.cancel(*run_id, "--obj_dir", str(folder), "-t", "Other", "--yes")
+        if workspace and not run_id:
+            assert err.value.code == (f"[sledgehammer] {folder} is held by run old of {DAG}, "
+                                      f"not by one of sledgehammer_Other_alice.")
+        assert ("db", "fail", DAG, "old") not in world.events and (folder / ".sledgehammer-run.lock").exists()
+        world.events, world.runs = [], mine
+        assert world.cancel(*run_id, "--obj_dir", str(folder), "-t", "Top", "--yes") == 0
+        assert world.events[:2] == [("db", "read", "alice", DAG, "old"), ("db", "fail", DAG, "old")]
+        assert not (folder / ".sledgehammer-run.lock").exists() and "obj_dir from" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("design, dag_id", [([], ""), (["-t", "Top"], DAG)])
+    @pytest.mark.parametrize("held", [False, True])
+    def test_a_run_id_counts_although_the_workspace_folder_is_not_held_by_that_run(self, world, tmp_path, held, design,
+                                                                                   dag_id) -> None:
+        ws = tmp_path / "ws" / "Top"
+        ws.mkdir(parents=True)
+        if held:
+            (ws / ".sledgehammer-run.lock").write_text(json.dumps({"dag_id": DAG, "run_id": "ws1", "user": "alice"}))
+        assert world.cancel("old", "--obj_dir", str(ws), *design, "--yes") == 0
+        assert world.events[:2] == [("db", "read", "alice", dag_id, "old"), ("db", "fail", DAG, "old")]
+        assert (ws / ".sledgehammer-run.lock").exists() == held and not world.lock.exists()
+
+    @pytest.mark.parametrize("design, dag_id", [([], ""), (["-t", "Top"], DAG)])
+    @pytest.mark.parametrize("made", [False, True])
+    def test_a_workspace_folder_that_no_run_holds_lists_my_runs(self, world, tmp_path, capsys, made, design,
+                                                                dag_id) -> None:
+        ws = tmp_path / "ws" / "Top"
+        if made:
+            ws.mkdir(parents=True)
+        nobody = f"no run holds {ws}" if made else f"found no folder {ws}"
+        world.runs = [_run(run_id="ws1", state="queued", tasks=[], started=None)]
+        with pytest.raises(SystemExit) as err:
+            world.cancel("--obj_dir", str(ws), *design, "--yes")
+        assert err.value.code == (
+            f"[sledgehammer] {nobody}. These runs of yours are running or queued; one that waits for its first stage "
+            f"holds none yet:\n  {'ws1':44s} queued, queued 43 min ago, of {DAG}\n"
+            f"  Cancel one with:  sledgehammer cancel <run_id>")
+        world.runs = []
+        assert world.cancel("--obj_dir", str(ws), *design, "--yes") == 0
+        who = f"{dag_id} has" if dag_id else "you have"
+        assert capsys.readouterr().out.endswith(
+            f"[sledgehammer] {nobody} and {who} no running or queued run; nothing to cancel.\n")
+        assert world.events == [("db", "read", "alice", dag_id, "")] * 2 and world.lock.exists()
+
+    def test_a_workspace_folder_that_a_run_of_another_user_holds_is_left_alone(self, world, tmp_path) -> None:
+        ws = tmp_path / "ws" / "Top"
+        ws.mkdir(parents=True)
+        (ws / ".sledgehammer-run.lock").write_text(json.dumps({"dag_id": "sledgehammer_Top_bob", "run_id": "old"}))
+        with pytest.raises(SystemExit) as err:
+            world.cancel("--obj_dir", str(ws), "--yes")
+        assert err.value.code == (f"[sledgehammer] {ws} is held by run old of sledgehammer_Top_bob, which is not one "
+                                  f"of your DAGs, so it is not yours to cancel.")
+        assert world.events == []
+
+    def test_a_run_id_with_an_obj_dir_is_a_run_of_the_dag_of_that_folder(self, world) -> None:
+        world.hold("new", "sledgehammer_Other_alice")
+        world.cancel("old", "--obj_dir", str(world.obj), "--yes")
+        assert world.events[0] == ("db", "read", "alice", DAG, "old")
+
+    def test_a_folder_that_a_run_of_another_user_holds_is_left_alone(self, world) -> None:
+        world.hold("a1", "sledgehammer_Top_ann")
+        world.runs = []
+        with pytest.raises(SystemExit, match="nothing of run a1 runs on this host"):
+            world.cancel("a1", "--obj_dir", str(world.obj), "--yes")
+        assert world.lock.exists()
 
     def test_a_holder_missing_from_the_database_still_has_its_processes_stopped(self, world, capsys) -> None:
         world.runs = []

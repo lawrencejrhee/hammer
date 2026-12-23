@@ -30,7 +30,7 @@ def test_setup_installs_hammer_airflow_and_the_postgres_driver_with_pip_into_the
     assert [c for c in box.calls("venv") if " install " in c] == first
     assert box.calls("env -m") == [f"env -m venv {box.venv}"]
     assert "=== done ===" in res.stdout.splitlines()
-    assert os.readlink(box.home / ".local" / "bin" / "sledgehammer") == str(box.venv / "bin" / "sledgehammer")
+    assert f"    source {box.checkout}/venv.sh" in res.stdout.splitlines()
     box.log.unlink()
     assert box.run("setup").returncode == 0
     assert [c for c in box.calls("venv") if " install " in c] == first[:2] and box.calls("env -m") == []
@@ -41,7 +41,7 @@ def test_setup_runs_no_uv_download_compiler_or_system_package_manager(tmp_path, 
     res = box.run("setup")
     assert res.returncode == 0, res.stdout + res.stderr
     assert {name: box.calls(name) for name in pip_setup.REFUSED_TOOLS} == {n: [] for n in pip_setup.REFUSED_TOOLS}
-    assert "PATH" not in (box.home / ".bashrc").read_text()
+    assert (box.home / ".bashrc").read_text() == "" and not (box.home / ".local").exists()
 
 
 def test_setup_installs_the_plugins_beside_the_checkout_with_pip(tmp_path, tools) -> None:

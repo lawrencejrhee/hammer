@@ -132,8 +132,11 @@ for dist in importlib.metadata.distributions():
         print(name, dist.version, urllib.parse.unquote(url.path) if url.scheme == "file" else "")
 ' 2>/dev/null || true
 }
-# The file of the hammer.vlsi that a python imports.
-_hammer_of() { "$1" -I -c 'import importlib.util as u; print(u.find_spec("hammer.vlsi").origin)' 2>/dev/null; }
+# The file of the hammer.vlsi that a python imports, a pip --user one too, but not the one in the current folder.
+_hammer_of() {
+    "$1" -E -c 'import sys; del sys.path[0]; import importlib.util as u; print(u.find_spec("hammer.vlsi").origin)' \
+        2>/dev/null
+}
 
 if [ -n "$_lab" ]; then
     echo "profile: lab (SLEDGE_LAB=1): Hammer only, no Airflow / Postgres"
@@ -152,8 +155,9 @@ fi
 
 if [ -z "$_py" ]; then
 step "uv"
-command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
+# venv.sh puts that folder on PATH as well, so uv's installer has no need to edit your shell startup files.
+command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
 uv --version
 fi
 
@@ -232,12 +236,6 @@ else
 fi
 fi
 
-if [ -z "$_lab$_py" ]; then
-step "persist PATH in ~/.bashrc"
-grep -q 'pg_local/usr/bin' "$HOME/.bashrc" 2>/dev/null || \
-    printf '\nexport PATH="$HOME/.local/bin:$HOME/pg_local/usr/bin:$PATH"\n' >> "$HOME/.bashrc"
-fi   # end of the default-profile-only prerequisites
-
 step "virtual environment + dependencies"
 if [ -n "$_py" ]; then
     # Your plugins are in the Python that setup is typed with or, when no environment is active in this shell or the one
@@ -254,8 +252,8 @@ if [ -n "$_py" ]; then
             || _why="was made for another folder, or not with python -m venv"
         if [ -n "$_why" ]; then
             echo "ERROR: $REPO/.venv $_why." >&2
-            echo "       Delete it. Then, in a Python environment outside it, run:" >&2
-            echo "       pip install -e $REPO && sledgehammer setup" >&2
+            echo "       Delete it, then type sledgehammer setup again. If that command is gone then, run this" >&2
+            echo "       first, in a Python environment of your own: pip install -e $(printf %q "$REPO")" >&2
             exit 1
         fi
     else
@@ -309,7 +307,7 @@ elif [ -n "$_lab" ]; then
             echo "  venv built on system interpreter $_syspy"
         else
             echo "  system python$PYVER absent or unusable; using uv's own build"
-            uv python install "$PYVER"
+            UV_PYTHON_INSTALL_BIN=0 uv python install "$PYVER"
             uv venv --python "$PYVER"
         fi
     fi
@@ -317,7 +315,8 @@ elif [ -n "$_lab" ]; then
     # --no-dev: pytest, pyright, tox, Sphinx and pylint are not needed to run a flow.
     uv sync --no-dev
 else
-    uv python install "$PYVER"
+    # Its command in ~/.local/bin would be the python3.11 of every terminal.
+    UV_PYTHON_INSTALL_BIN=0 uv python install "$PYVER"
     [ -d .venv ] || uv venv --python "$PYVER"
     uv lock
     uv sync --group dev
@@ -365,50 +364,9 @@ else
 fi
 python3 -c "import asyncpg" || { echo "ERROR: asyncpg is missing; Airflow 3 needs it for a Postgres metadata DB." >&2; exit 1; }
 
-step "put 'sledgehammer' on PATH (~/.local/bin)"
-# A link to this one command, so the venv's python and pip do not shadow the system's.
-mkdir -p "$HOME/.local/bin"
-_link="$HOME/.local/bin/sledgehammer"
-_old_link="$(readlink "$_link" 2>/dev/null || true)"
-if [ -n "$_old_link" ] && [ "$(readlink -f "$_link")" != "$(readlink -f "$REPO/.venv/bin/sledgehammer")" ]; then
-    if [ -e "$_link" ]; then
-        echo "  was -> $_old_link"
-    else
-        echo "  was -> $_old_link (no longer exists)"
-    fi
-elif [ -z "$_old_link" ] && [ -e "$_link" ]; then
-    echo "  replacing the file at $_link (a pip --user install?) with the link"
-fi
-ln -sfn "$REPO/.venv/bin/sledgehammer" "$HOME/.local/bin/sledgehammer"
-"$HOME/.local/bin/sledgehammer" --help >/dev/null
-# Any other sledgehammer on the caller's PATH or in its conda (a Chipyard env's, say) can run instead of this one.
-_self="$(readlink -f "$REPO/.venv/bin/sledgehammer")"
-_seen=""
-IFS=: read -ra _dirs <<< "$_caller_path${_caller_conda_exe:+:$(dirname "$_caller_conda_exe")}"
-for _d in "${_dirs[@]}"; do
-    [ -n "$_d" ] && [ -f "$_d/sledgehammer" ] && [ -x "$_d/sledgehammer" ] || continue
-    # A copy installed from this checkout hands over to its venv.
-    [ -n "$_py" ] && [ "$(_hammer_of "$_d/python")" -ef hammer/vlsi/__init__.py ] && continue
-    _r="$(readlink -f "$_d/sledgehammer")"
-    case " $_seen " in *" $_r "*) continue ;; esac
-    _seen="$_seen $_r"
-    [ "$_r" = "$_self" ] && continue
-    echo "  WARNING: $_d/sledgehammer is another copy; it runs instead of this one wherever $_d comes"
-    echo "           first on PATH (check with: type -a sledgehammer). An older copy may run without"
-    echo "           handing off to its checkout's venv; if it is stale, uninstall it from that environment."
-done
-echo "  $HOME/.local/bin/sledgehammer -> $REPO/.venv/bin/sledgehammer"
-_mode="$HOME/.local/bin/mode"
-if [ ! -e "$_mode" ] || grep -qs 'hammer\.shell' "$_mode"; then
-    ln -sfn "$REPO/.venv/bin/mode" "$_mode"
-    echo "  $_mode -> $REPO/.venv/bin/mode"
-else
-    echo "  WARNING: $_mode is another program and stays; type sledgehammer mode set ... instead of mode set ..."
-fi
-
-step "remove the old 'sledgehammer' shell function from ~/.bashrc"
-# It shadowed the real command; only the block this script used to write is removed, and only now that the link works.
-bash "$REPO/scripts/bashrc_drop_old_sledgehammer.sh" "$HOME/.bashrc"
+step "verify sledgehammer runs"
+.venv/bin/sledgehammer --help >/dev/null
+echo "  ok"
 fi   # end of the default-profile-only Airflow / Postgres block
 
 step "hammer plugins (editable, any that sit next to this checkout)"
@@ -465,7 +423,8 @@ if [ -z "${SLEDGE_NO_PLUGINS:-}" ]; then
             elif [ "$_version" != "$_old" ]; then
                 echo "  WARNING: $_from has $_name $_version;"
                 echo "           .venv, where sledgehammer runs the stages, has ${_old:-none of it}."
-                echo "           Install that one there as well, with: $REPO/.venv/bin/python -m pip install ..."
+                echo "           Install that one there as well, with:"
+                echo "           $(printf %q "$REPO/.venv/bin/python") -m pip install ..."
             else
                 continue
             fi
@@ -494,16 +453,46 @@ else
     exit 1
 fi
 
-step "persist PATH in ~/.bashrc"
-# Appended, never prepended: .venv/bin carries its own python, python3 and pip,
-# and putting it first would shadow the system ones for everything else.
-_venv_bin="$REPO/.venv/bin"
-if grep -qF "$_venv_bin" "$HOME/.bashrc" 2>/dev/null; then
-    echo "  already present"
-else
-    printf '\n# hammer-vlsi (SledgeHammer). Appended on purpose; see scripts/uv_setup.sh.\nexport PATH="$PATH:%s"\n' "$_venv_bin" >> "$HOME/.bashrc"
-    echo "  added to ~/.bashrc"
 fi
+
+step "remove what an earlier setup put on PATH"
+for _name in sledgehammer mode; do
+    _link="$HOME/.local/bin/$_name"
+    _to="$(readlink "$_link" 2>/dev/null || true)"
+    # Setup linked these to a checkout's .venv; any other file or link of that name is yours.
+    case "$_to" in */.venv/bin/"$_name")
+        if [ ! -e "$_link" ] || grep -q 'hammer\.shell' "$_link"; then
+            rm "$_link" && echo "  removed $_link -> $_to"
+        fi ;;
+    esac
+done
+bash "$REPO/scripts/bashrc_drop_old_sledgehammer.sh" "$HOME/.bashrc" || echo "  could not change $HOME/.bashrc"
+if [ -z "$_lab" ]; then
+# Any other sledgehammer on the caller's PATH or in its conda, a Chipyard env's for example.
+_self="$(readlink -f "$REPO/.venv/bin/sledgehammer")"
+_seen="" _sourced=""
+IFS=: read -ra _dirs <<< "$_caller_path${_caller_conda_exe:+:$(dirname "$_caller_conda_exe")}"
+for _d in "${_dirs[@]}"; do
+    [ -n "$_d" ] && [ -f "$_d/sledgehammer" ] && [ -x "$_d/sledgehammer" ] || continue
+    # A checkout's own is on PATH while its venv.sh is sourced. Its .venv can be a link to another disk.
+    _of="$_d/../.."
+    [ ! "$_d" -ef "${AIRFLOW_HOME:-/nonexistent}/.venv/bin" ] || _of="$AIRFLOW_HOME"
+    if [ -f "$_of/venv.sh" ]; then
+        if [ ! "$_of" -ef . ] && [ "$(_hammer_of "$_d/python")" -ef hammer/vlsi/__init__.py ]; then
+            _sourced="$(cd "$_of" && pwd)"
+        fi
+        continue
+    fi
+    # A copy installed from this checkout hands over to its venv. Its first line names the Python that it is for.
+    _python="$(sed -n '1s|^#!\(/.*/python[0-9.]*\)$|\1|p' "$_d/sledgehammer")"
+    [ "$(_hammer_of "${_python:-$_d/python}")" -ef hammer/vlsi/__init__.py ] && continue
+    _r="$(readlink -f "$_d/sledgehammer")"
+    case " $_seen " in *" $_r "*) continue ;; esac
+    _seen="$_seen $_r"
+    [ "$_r" = "$_self" ] && continue
+    echo "  WARNING: $_d/sledgehammer is another copy, which runs in place of this one"
+    echo "           wherever that folder comes first on PATH. If you do not need it, uninstall it there."
+done
 fi
 
 if [ -z "$_lab" ]; then
@@ -563,22 +552,22 @@ fi
 fi
 
 step "done"
+_first="Type this first in every terminal, this one too:
+    source $(printf %q "$REPO/venv.sh")
+(in csh or tcsh: source $(printf %q "$REPO/.venv/bin/activate.csh"))"
 if [ -n "$_lab" ]; then
 cat <<EOF
-Hammer is installed in $REPO/.venv and its scripts are on PATH for new bash
-shells, through ~/.bashrc. zsh, csh, or a login shell that skips ~/.bashrc,
-needs the same PATH entry in its own startup file.
-For this shell:
-    export PATH="\$PATH:$REPO/.venv/bin"
-Check it works with:
+Hammer is installed in $REPO/.venv.
+$_first
+Then check that it works with:
     hammer-vlsi -h
-If it prints "hammer-shell does not appear to be on the path" instead of its
-usage, PATH is wrong: open a new shell or run the export above.
 EOF
-elif [ -n "$_py" ]; then
-if [ -f "$SECRETS_FILE" ]; then
-    echo "Setup complete. Start the stack from any directory with:"
 else
+if [ -f "$SECRETS_FILE" ]; then
+    echo "Setup complete. $_first"
+    echo "Then start the stack from any directory with:"
+else
+    echo "$_first"
     echo "Airflow is installed but has no database yet. Make your own Postgres with"
     echo "'sledgehammer postgres use local', or name one you have with 'sledgehammer"
     echo "postgres configure'. Then start the stack from any directory with:"
@@ -589,18 +578,14 @@ cat <<EOF
 once with 'sledgehammer buildfile' from its vlsi directory, then run flows there
 with 'sledgehammer syn', 'sledgehammer par', ..., or from anywhere with
 'sledgehammer syn -t <design>'.
-In a shell without this Python environment, the same command is
-$HOME/.local/bin/sledgehammer.
 EOF
-else
-cat <<EOF
-Setup complete. Open a new shell, then start the stack from any directory with:
-    sledgehammer
-(first launch runs the DB migrations automatically.) Register a design's DAG
-once with 'sledgehammer buildfile' from its vlsi directory, then run flows there
-with 'sledgehammer syn', 'sledgehammer par', ..., or from anywhere with
-'sledgehammer syn -t <design>'.
-PATH was added to ~/.bashrc only. If your shell does not read it (zsh, csh, or
-a login shell that skips ~/.bashrc), add $HOME/.local/bin to PATH yourself.
-EOF
+if [ -n "$_sourced" ]; then
+    _python="$_sourced/.venv/bin/python"
+    if _imports "$_python" pip; then _back="$(printf %q "$_python") -m pip install"
+    else _back="uv pip install --python $(printf %q "$_python")"; fi
+    echo
+    echo "NOTE: pip put this Hammer into $_sourced/.venv too, as that one is sourced here."
+    echo "To give that one its own Hammer back, run:"
+    echo "    $_back -e $(printf %q "$_sourced")"
+fi
 fi

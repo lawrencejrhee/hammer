@@ -75,7 +75,7 @@ class TestHandOff:
 
     def test_from_another_python_it_runs_in_the_checkouts_venv(self, tmp_path, monkeypatch) -> None:
         exe = str(fake_postgres.executable(tmp_path / ".venv" / "bin" / "sledgehammer", "#!/bin/sh\n"))
-        monkeypatch.setattr(sledgehammer_cli, "_checkout_for_cwd", lambda: str(tmp_path))
+        monkeypatch.setattr(sledgehammer_cli, "REPO", str(tmp_path))
         monkeypatch.setenv(sledgehammer_cli.DELEGATED_ENV, "")
         monkeypatch.delenv(sledgehammer_cli.DELEGATED_ENV)
         given = []

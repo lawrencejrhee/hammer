@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+from tests.utils import fake_postgres
+
 VENV_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "venv.sh")
 # uv's real activate script finds itself in bash and zsh; the stand-in bakes its path in.
 ACTIVATE = 'export VIRTUAL_ENV="{venv}"\nexport PATH="$VIRTUAL_ENV/bin:$PATH"\n'
@@ -17,7 +19,8 @@ def _checkout(tmp_path, with_venv=True):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     with open(VENV_SH) as src:
-        (checkout / "venv.sh").write_text(src.read().replace("\r\n", "\n"))
+        # Without BWRC's own file of tools, which a BWRC machine has.
+        (checkout / "venv.sh").write_text(src.read().replace("\r\n", "\n").replace("/tools/C/", "/none/"))
     if with_venv:
         (checkout / ".venv" / "bin").mkdir(parents=True)
         (checkout / ".venv" / "bin" / "activate").write_text(ACTIVATE.format(venv=checkout / ".venv"))
@@ -62,12 +65,65 @@ def test_venv_bin_precedes_local_bin(tmp_path, shell) -> None:
     assert path.index(str(checkout / ".venv" / "bin")) < path.index(str(tmp_path / "home" / ".local" / "bin"))
 
 
-def test_missing_venv_fails_loudly(tmp_path, shell) -> None:
-    checkout = _checkout(tmp_path, with_venv=False)
+# The start of the function that older setups wrote into ~/.bashrc, and one of your own.
+OLD_FUNCTION = 'sledgehammer() {\n    [ -f "$repo/scripts/airflow-standalone-ldap.py" ] || echo old\n}\n'
+OWN_FUNCTION = "sledgehammer() {\n    echo mine\n}\n"
+
+
+@pytest.mark.parametrize("function,runs", [("", "sourced"), (OLD_FUNCTION, "sourced"), (OWN_FUNCTION, "mine")])
+def test_the_sourced_checkouts_command_runs(tmp_path, shell, function, runs) -> None:
+    checkout = _checkout(tmp_path)
+    for directory, says in ((checkout / ".venv" / "bin", "sourced"), (tmp_path / "home" / ".local" / "bin", "linked"),
+                            (tmp_path / "env", "installed")):
+        fake_postgres.executable(directory / "sledgehammer", f"#!/bin/sh\necho {says}\n")
+    script = f"{function}source {checkout}/venv.sh > /dev/null\nsledgehammer\n"
+    argv = [shell, "-f", "-c", script] if shell == "zsh" else [shell, "-c", script]
+    res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                         env={"HOME": str(tmp_path / "home"), "PATH": f"{tmp_path}/env:/usr/bin:/bin"})
+    assert res.stdout == f"{runs}\n", res.stderr
+
+
+@pytest.mark.parametrize("airflow", [True, False])
+def test_only_a_checkout_with_airflow_is_checked_for_psycopg2(tmp_path, shell, airflow) -> None:
+    checkout = _checkout(tmp_path)
+    fake_postgres.executable(checkout / ".venv" / "bin" / "python3", "#!/bin/sh\necho 'No module' >&2\nexit 1\n")
+    if airflow:
+        fake_postgres.executable(checkout / ".venv" / "bin" / "airflow", "#!/bin/sh\n")
+    _, err = _source(tmp_path, checkout, "./venv.sh", shell=shell)
+    assert ("psycopg2 cannot load" in err) == airflow
+
+
+def test_a_checkout_that_was_copied_or_renamed_is_not_activated(tmp_path, shell) -> None:
+    checkout = _checkout(tmp_path)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(checkout / ".venv")], check=True)
     out, err = _source(tmp_path, tmp_path, checkout / "venv.sh", shell=shell)
+    assert (out["RC"], out["VE"]) == ("0", str(checkout / ".venv")), err
+    copy = shutil.copytree(checkout, tmp_path / "copy", symlinks=True)
+    out, err = _source(tmp_path, tmp_path, copy / "venv.sh", shell=shell)
+    assert out["RC"] != "0" and f"{copy}/.venv was made for {checkout}," in err
+    assert (out["AH"], out["VE"]) == ("", "") and "/.venv/bin" not in out["PATH"]
+
+
+def test_a_script_that_traps_errors_meets_none(tmp_path) -> None:
+    trap = "trap 'echo trapped: $BASH_COMMAND >&2' ERR"
+    res = subprocess.run(["bash", "-c", f"set -Eeuo pipefail\n{trap}\nsource {_checkout(tmp_path)}/venv.sh\n"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                         env={"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"})
+    assert res.returncode == 0 and "trapped" not in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("other", ["sourced", "deactivated since", "none"])
+def test_missing_venv_fails_loudly(tmp_path, shell, other) -> None:
+    checkout, hammer = _checkout(tmp_path, with_venv=False), tmp_path / "other"
+    fake_postgres.executable(hammer / ".venv" / "bin" / "sledgehammer", "")
+    path = f"{hammer}/.venv/bin:/usr/bin:/bin" if other == "sourced" else "/usr/bin:/bin"
+    out, err = _source(tmp_path, tmp_path, checkout / "venv.sh", shell=shell, PATH=path,
+                       **({} if other == "none" else {"AIRFLOW_HOME": str(hammer)}))
     assert out["RC"] != "0"
-    assert "no venv at" in err
-    assert out["AH"] == ""
+    assert "no venv at" in err and f"cd {checkout} && sledgehammer setup\n" in err
+    # With no Hammer sourced there may be no sledgehammer command yet.
+    assert (f"pip install -e {checkout}\n" in err) == (other != "sourced")
+    assert out["AH"] == ("" if other == "none" else str(hammer))
 
 
 def test_relative_source_with_cdpath_set(tmp_path, shell) -> None:

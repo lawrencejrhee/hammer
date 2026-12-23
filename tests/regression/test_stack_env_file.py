@@ -56,8 +56,9 @@ def passthrough(tmp_path, monkeypatch):
     return go
 
 
-def test_passthrough_reads_stack_env(env_file, passthrough, capsys) -> None:
-    env_file(**{_CONN: "postgresql://stack/db", "HAMMER_PG_HOST": "stackhost"})
+def test_passthrough_reads_stack_env(env_file, passthrough, tmp_path, monkeypatch, capsys) -> None:
+    env_file(**{_CONN: "postgresql://stack/db", "HAMMER_PG_HOST": "stackhost", "AIRFLOW_HOME": "/stack"})
+    monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path))
     env = passthrough()
     assert env[_CONN] == "postgresql://stack/db"
     assert env["HAMMER_PG_HOST"] == "stackhost"
@@ -69,6 +70,17 @@ def test_passthrough_export_beats_env_file(env_file, passthrough, monkeypatch) -
     env_file(**{_CONN: "postgresql://stack/db"})
     monkeypatch.setenv(_CONN, "postgresql://mine/db")
     assert passthrough()[_CONN] == "postgresql://mine/db"
+
+
+@pytest.mark.parametrize("home, database, taken", [("repo", "", "/stack"), ("repo", "postgresql://mine/db", "repo"),
+                                                   ("/mine", "", "/mine")])
+def test_airflow_home_counts_as_yours_unless_only_venv_sh_set_it(env_file, monkeypatch, home, database, taken) -> None:
+    env_file(AIRFLOW_HOME="/stack", HAMMER_PD_CACHE="1")
+    monkeypatch.setenv("AIRFLOW_HOME", home.replace("repo", sledgehammer_cli.REPO))
+    if database:
+        monkeypatch.setenv(_CONN, database)
+    assert sledgehammer_cli._load_stack_env()
+    assert os.environ["AIRFLOW_HOME"] == taken.replace("repo", sledgehammer_cli.REPO)
 
 
 def test_studio_reads_stack_env(env_file, tmp_path, capsys) -> None:
