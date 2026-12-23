@@ -72,7 +72,8 @@ def _no_developer_stack_env(monkeypatch):
 def _no_developer_build(monkeypatch):
     """Keep a developer's own build, registered designs and secrets out of the CLIs under test, which could run them."""
     for name in ("OBJ_DIR", "HAMMER_DAGS_FOLDER", "AIRFLOW__CORE__DAGS_FOLDER", "AIRFLOW_CONFIG",
-                 "SLEDGE_SECRETS_FILE"):
+                 "SLEDGE_SECRETS_FILE", "SLEDGE_SECRETS_SUM", "SLEDGE_SECRETS_FROM", "SLEDGE_SECRETS_FOR",
+                 "SLEDGE_SECRETS_LOADED"):
         monkeypatch.delenv(name, raising=False)
 
 

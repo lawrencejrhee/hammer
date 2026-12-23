@@ -50,12 +50,14 @@ def test_a_stack_env_conn_reaches_the_commands_but_not_the_server_sledgehammer_s
     assert "stackpw" not in out + err and "oldpw" not in out + err
 
 
-def test_a_switch_warns_that_a_stack_env_conn_keeps_winning(box, monkeypatch) -> None:
-    env_file = stack_file(box, monkeypatch, f"export {CONN}={STACK_CONN}\n")
+@pytest.mark.parametrize("names, until", [(CONN, "you source venv.sh"),
+                                          ("HAMMER_PG_HOST", "you remove it from that file")])
+def test_a_switch_warns_that_a_stack_env_file_keeps_winning(box, monkeypatch, names, until) -> None:
+    env_file = stack_file(box, monkeypatch, f"export {names}={STACK_CONN if names == CONN else 'iris.example.edu'}\n")
     rc, out, _ = box.run("configure", answers=[*CONFIGURE, "n"])
     assert rc == 1
-    assert f"WARNING: {CONN} is set in the stack env file {env_file}, so it keeps winning over this switch for " \
-           "the other sledgehammer commands and studio until you remove it from that file." in out
+    assert f"WARNING: {names} is set in the stack env file {env_file}, so it keeps winning over this switch for " \
+           f"the other sledgehammer commands and studio until {until}." in out
     assert box.secrets.read_text() == SECRETS
 
 

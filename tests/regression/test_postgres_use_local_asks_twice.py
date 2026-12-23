@@ -95,7 +95,7 @@ def test_overrides_are_named_before_the_questions(box, monkeypatch) -> None:
     assert f"WARNING: HAMMER_PG_HOST is set in the stack env file {env_file}, so it keeps winning over this " \
            "switch for the other sledgehammer commands and studio until you remove it from that file." in plan
     assert "WARNING: HAMMER_PG_PASSWORD is set in this shell's environment, so it keeps winning over this " \
-           "switch for studio and hammer-vlsi until you unset it." in plan
+           "switch for studio and hammer-vlsi until you unset it or source venv.sh." in plan
     assert "exported-pw" not in out
     assert_nothing_changed(box)
 

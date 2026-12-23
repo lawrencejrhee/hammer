@@ -37,6 +37,7 @@ import contextlib
 import getpass
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -292,16 +293,18 @@ class _Session:
 
     def __init__(self) -> None:
         self.shell = dict(os.environ)
+        self.loaded = sledgehammer_cli.loaded_secrets()
         self.stack_file = sledgehammer_cli._load_stack_env()
-        self.stack = {var: value for var, value in os.environ.items() if var not in self.shell}
+        # The file also wins over what venv.sh loaded.
+        self.stack = {var: value for var, value in os.environ.items() if self.shell.get(var) != value}
         self.stack_label = f"the stack env file {self.stack_file}"
         os.environ.setdefault("AIRFLOW_HOME", sledgehammer_cli.REPO)
         self.overrides: Dict[str, str] = {}
         for var in WATCHED:
-            if self.shell.get(var):
-                self.overrides[var] = SHELL
-            elif self.stack.get(var):
+            if self.stack.get(var):
                 self.overrides[var] = self.stack_label
+            elif self.shell.get(var):
+                self.overrides[var] = SHELL
         self.secrets_file = pd_store.secrets_file()
         self.secrets_label = f"the encrypted secrets {self.secrets_file}"
         self.target_file = pd_store.postgres_target_file(self.secrets_file)
@@ -338,12 +341,16 @@ class _Session:
     def views(self, secrets: Optional[Dict[str, str]] = None) -> List[_View]:
         """The environment of the server sledgehammer starts, the other sledgehammer commands, studio and hammer-vlsi."""
         secrets = self.secrets if secrets is None else secrets
+        # What venv.sh loaded from the secrets is no setting of your own: sourcing it again takes the new ones.
+        loaded = {var: secrets[var] for var in self.loaded
+                  if var in secrets and self.shell[var] == self.secrets.get(var)}
         out = []
         for who, with_stack, with_secrets in ((SERVER, False, True), (COMMANDS, True, True),
                                               ("studio", True, False), ("hammer-vlsi", False, False)):
-            src = dict.fromkeys(self.stack, self.stack_label) if with_stack else {}
-            src.update(dict.fromkeys(self.shell, SHELL))
-            env = {var: self.shell[var] if where == SHELL else self.stack[var] for var, where in src.items()}
+            stack = self.stack if with_stack else {}
+            env = {**self.shell, **loaded, **stack}
+            src = {**dict.fromkeys(self.shell, SHELL), **dict.fromkeys(loaded, self.secrets_label),
+                   **dict.fromkeys(stack, self.stack_label)}
             if with_secrets and not env.get(CONN):
                 env.update(secrets)
                 src.update(dict.fromkeys(secrets, self.secrets_label))
@@ -480,7 +487,7 @@ def _show(session: _Session) -> int:
             _row(name, airflow.get(field, ""), airflow_source)
         _row("reachable", _reachable(airflow))
         hidden = pd_store._parse_conn_uri(session.secrets.get(CONN, ""))
-        if session.overrides.get(CONN) == SHELL and hidden:
+        if airflow_source == SHELL and hidden:
             print(f"  this wins over the encrypted secrets, which name {_conn_where(hidden)}")
     elif server.env.get(CONN):
         print(f"  {CONN} from {airflow_source} is not a Postgres URL this command can read")
@@ -538,7 +545,25 @@ def _show(session: _Session) -> int:
 
 def _warn(session: _Session, views: List[_View], rewrites: str = f"{CONN} and {PASSWORD}",
           skip: Tuple[str, ...] = ()) -> None:
+    # Sourcing venv.sh after the switch loads the new secrets, unless a connection of your own is set or it is told not
+    # to. A stack env file that names another database than those is left out from then on.
+    conn = views[0].env.get(CONN)
+    loads = views[0].src.get(CONN) == session.secrets_label and not session.shell.get("SLEDGE_NO_AUTO_SECRETS")
+    file = sledgehammer_cli._find_stack_env()
+    left_out = loads and file and \
+        not same_database(sledgehammer_cli._stack_env(file, **{CONN: conn}).get(CONN) or conn, conn)
+    # What the file sets, too, is back once it is no longer set here.
+    again = sledgehammer_cli._stack_env(file, **dict.fromkeys(WATCHED, "")) if file and not left_out else {}
     for var, where, who in session.reach(views):
+        until = ""
+        if where == SHELL and again.get(var):
+            until = f"unset it and remove it from the stack env file {file}"
+        elif left_out if where == session.stack_label else loads and (var, where) == (PASSWORD, SHELL):
+            until = f"{'unset it or ' if where == SHELL else ''}source venv.sh"
+        if until and var not in skip:
+            print(f"WARNING: {var} is set in {where}, so it keeps winning over this switch for {who} "
+                  f"until you {until}.")
+            continue
         if var in skip:
             continue
         if where == session.secrets_label:
@@ -552,6 +577,12 @@ def _warn(session: _Session, views: List[_View], rewrites: str = f"{CONN} and {P
 
 def _moved(a: Tuple, b: Tuple) -> bool:
     return not _same_server(a[:2], b[:2]) or a[2] != b[2]
+
+
+def same_database(a: str, b: str) -> bool:
+    """Whether two connections lead to the same database, however each of them is written."""
+    at = [pd_store._with_default_port(pd_store._parse_conn_uri(conn)) for conn in (a, b)]
+    return a == b or all(at) and not _moved(*(tuple(one.get(key) for key in ("host", "port", "dbname")) for one in at))
 
 
 def _plan(session: _Session, new: Target, takes_over: Optional[str] = None) -> Optional[str]:
@@ -709,9 +740,15 @@ def _apply(session: _Session, new: Target, password: str, password_file: Optiona
         return 0
     print(f"SledgeHammer now uses {_server(new.host, new.port)} as {new.user}: Airflow database {new.airflow_db}, "
           f"cache database {new.cache_db}.")
-    print("Restart a running sledgehammer server so Airflow picks it up. Outside Airflow, studio and hammer-vlsi "
-          f"follow now and log in with {login}.")
+    print("Restart a running sledgehammer server so Airflow picks it up.")
+    _source_again()
+    print(f"Outside Airflow, studio and hammer-vlsi then follow too and log in with {login}.")
     return 0
+
+
+def _source_again() -> None:
+    print("Type this again in every open terminal, this one too:\n"
+          f"    source {shlex.quote(os.path.join(sledgehammer_cli.REPO, 'venv.sh'))}")
 
 
 def _confirm(first: str, stay: Optional[str]) -> bool:
@@ -994,6 +1031,8 @@ def _cache(session: _Session) -> int:
     print(f"Wrote {session.target_file}.")
     print(f"The cache now uses {_where(user, host, port, cache_db)}, and Airflow keeps its own database. Restart a "
           f"running sledgehammer server so its tasks pick it up.")
+    if not pgpass:
+        _source_again()
     return 0
 
 

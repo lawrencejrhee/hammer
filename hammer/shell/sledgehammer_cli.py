@@ -70,7 +70,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import NoReturn, Optional
+from typing import List, NoReturn, Optional
 
 # hammer/shell/sledgehammer_cli.py -> repo root is three levels up.
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -216,14 +216,50 @@ def _note_foreign_airflow_home() -> None:
               f"  If your stack env file sets AIRFLOW_HOME, take it out there first.", file=sys.stderr)
 
 
+def _cksum(data: bytes) -> str:
+    return ":".join(subprocess.run(["cksum"], input=data, capture_output=True).stdout.decode().split())
+
+
+def _secrets_file() -> str:
+    return os.path.expanduser(os.environ.get("SLEDGE_SECRETS_FILE")
+                              or os.path.join(REPO, ".sledgehammer", "airflow-secrets.env.gpg"))
+
+
+def loaded_secrets() -> List[str]:
+    """The settings that still have the value which venv.sh loaded for them from the encrypted secrets."""
+    loaded = dict(item.partition("=")[::2] for item in os.environ.get("SLEDGE_SECRETS_LOADED", "").split())
+    return [name for name in loaded if name in os.environ
+            and _cksum(os.fsencode(os.environ[name]) + b"\n") == loaded[name]]
+
+
+def old_secrets() -> str:
+    """How to load the present secrets while this terminal has another checkout's, or ones that have changed since."""
+    import shlex
+    conn, loaded = "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN", os.environ.get("SLEDGE_SECRETS_SUM")
+    if not loaded or (os.environ.get(conn) and conn not in loaded_secrets()):
+        return ""  # Nothing was loaded, or you have named another database since.
+    enc, checkout = os.environ.get("SLEDGE_SECRETS_FROM", ""), os.environ.get("SLEDGE_SECRETS_FOR", "")
+    if not _this_checkout(checkout) and os.path.isfile(os.path.join(REPO, ".venv", "bin", "activate")):
+        enc, checkout = _secrets_file(), REPO  # Another checkout was sourced last, and this one can be too.
+    try:
+        with open(enc, "rb") as f:
+            now = f.read()
+    except OSError:
+        now = b""
+    venv_sh = os.path.join(checkout, "venv.sh")
+    if _cksum(now) == loaded or not os.path.isfile(venv_sh):
+        return ""
+    return (f"[sledgehammer] this terminal has other secrets loaded than the ones that are in {enc} now.\n"
+            f"  Load those first, with: source {shlex.quote(venv_sh)}")
+
+
 def _load_secrets() -> None:
     """Decrypt the same GPG secrets the launcher uses into the environment, so
     airflow passthrough commands can reach the metadata DB. No-op if there's no
     secrets file, apart from one stderr line whenever no metadata DB connection
     ends up set, naming the airflow.cfg that Airflow then falls back to.
     """
-    enc = os.path.expanduser(os.environ.get(
-        "SLEDGE_SECRETS_FILE", os.path.join(REPO, ".sledgehammer", "airflow-secrets.env.gpg")))
+    enc = _secrets_file()
     # reuse-already-loaded secrets: skip a redundant decrypt (and passphrase
     # prompt) when they're already exported into this environment.
     if os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"):
@@ -522,44 +558,58 @@ def _find_stack_env():
         d = parent
 
 
+def _stack_env(f, **given):
+    """The environment that sourcing the stack env file makes of this one with the given settings, or {}."""
+    try:
+        res = subprocess.run(
+            # the path goes in as $1, never into the script text, so a
+            # directory name with quotes or $(...) cannot run as code
+            ["bash", "-c", '_sledgehammer_env_file=$1; set --; set -a; '
+             'source "$_sledgehammer_env_file" >/dev/null 2>&1; env -0', "_", f],
+            capture_output=True, timeout=60, env={**os.environ, **given})
+    except Exception:
+        return {}
+    return {} if res.returncode else dict(chunk.decode("utf-8", "ignore").split("=", 1)
+                                          for chunk in res.stdout.split(b"\0") if b"=" in chunk)
+
+
 def _load_stack_env():
     """Source the stack env file into this process, if one is found.
 
     Makes `sledgehammer par -t Top` work in a bare shell: the CLI configures
     itself instead of requiring `source stack_env.sh` first. Values already in
     the environment win, so an explicit export always beats the file. A no-op
-    when the stack is already configured or no file exists.
+    when the stack is already configured or no file exists. Exits while this
+    terminal has old secrets loaded.
     """
-    if os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN") and \
-            os.environ.get("HAMMER_PG_HOST"):
+    old = old_secrets()
+    if old:
+        sys.exit(old)
+    conn = "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"
+    if os.environ.get(conn) and os.environ.get("HAMMER_PG_HOST"):
         return None
     f = _find_stack_env()
-    if not f:
+    theirs = _stack_env(f) if f else {}
+    if not theirs:
         return None
-    try:
-        # run the file in a shell and diff the environment it produces
-        res = subprocess.run(
-            # the path goes in as $1, never into the script text, so a
-            # directory name with quotes or $(...) cannot run as code
-            ["bash", "-c", '_sledgehammer_env_file=$1; set --; set -a; '
-             'source "$_sledgehammer_env_file" >/dev/null 2>&1; env -0', "_", f],
-            capture_output=True, timeout=60)
-        if res.returncode != 0:
-            return None
-        given = set(os.environ)
-        # venv.sh sets this in every terminal, so while no database is loaded it does not count as set by you.
-        if not os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN") \
-                and _this_checkout(os.environ.get("AIRFLOW_HOME") or os.devnull):
-            given.remove("AIRFLOW_HOME")
-        for chunk in res.stdout.split(b"\0"):
-            if not chunk or b"=" not in chunk:
-                continue
-            k, v = chunk.decode("utf-8", "ignore").split("=", 1)
-            # never override what the caller set explicitly
-            if k and k not in given:
-                os.environ[k] = v
-    except Exception:
-        return None
+    loaded = loaded_secrets()
+    if conn in loaded:
+        if theirs.get(conn) not in (None, "", os.environ[conn]):
+            from hammer.shell.sledgehammer_postgres import same_database  # Too slow to load for every command.
+            if not same_database(theirs[conn], os.environ[conn]):
+                print(f"[sledgehammer] left out {f}, which names another Airflow database\n"
+                      f"  than the one that venv.sh loaded. To use that file, source it after venv.sh.",
+                      file=sys.stderr)
+                return None
+        theirs[conn] = os.environ[conn]
+    given = set(os.environ) - set(loaded)
+    # venv.sh sets this in every terminal, so while no database is loaded it does not count as set by you.
+    if not os.environ.get(conn) and _this_checkout(os.environ.get("AIRFLOW_HOME") or os.devnull):
+        given.discard("AIRFLOW_HOME")
+    for k, v in theirs.items():
+        # never override what the caller set explicitly
+        if k and k not in given:
+            os.environ[k] = v
     return f
 
 
@@ -1216,9 +1266,12 @@ def main() -> int:
         if sub in ("lite", "full"):
             os.environ["SLEDGE_LITE"] = "1" if sub == "lite" else "0"
         _note_own_hammer()
-        # venv.sh sets up the BWRC tool environment that the workers inherit.
+        # venv.sh sets up the BWRC tool environment that the workers inherit. The server keeps its database when you
+        # switch to another one, so the commands in its tasks do too.
+        if not old_secrets():
+            os.environ.pop("SLEDGE_SECRETS_SUM", None)  # Without it venv.sh leaves what this terminal has loaded.
         cmd = ["bash", "-c", 'cd "$1" && shift && _sledgehammer_argv=("$@") && set -- && '
-               'source ./venv.sh && exec "${_sledgehammer_argv[@]}"',
+               'source ./venv.sh && unset SLEDGE_SECRETS_SUM && exec "${_sledgehammer_argv[@]}"',
                "sledgehammer", REPO, sys.executable, LAUNCHER] + args[1:]
         if os.environ.get("SLEDGE_DRYRUN"):
             print(f"[dryrun] launch  "
