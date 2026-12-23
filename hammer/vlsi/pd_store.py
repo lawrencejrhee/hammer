@@ -73,7 +73,7 @@ except ImportError:
     # the whole run: cache_or_run already falls back to running the stage
     # normally on any pd_store error, so plain hammer keeps working in envs that
     # never installed the cache driver (e.g. a chipyard conda env). Install
-    # psycopg2 (see UV_SETUP.md; `conda install psycopg2` in a conda env) to
+    # psycopg2 (see SLEDGEHAMMER.md; `conda install psycopg2` in a conda env) to
     # turn the cache back on.
     psycopg2 = None  # type: ignore
     Json = None      # type: ignore
@@ -612,7 +612,7 @@ def _connect():
     if psycopg2 is None:
         raise DatabaseUnavailable(
             "psycopg2 is not installed; the Postgres PD cache is unavailable. "
-            "Install psycopg2 (see UV_SETUP.md, or `conda install psycopg2` in a "
+            "Install psycopg2 (see SLEDGEHAMMER.md, or `conda install psycopg2` in a "
             "conda env) to enable caching."
         )
     settings = _pg_settings()

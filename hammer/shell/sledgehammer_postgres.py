@@ -60,7 +60,7 @@ PROBE_TIMEOUT = 5
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 HOST_RE = re.compile(r"[A-Za-z0-9_.:-]+\Z")
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.$-]*\Z")
-MERGE_STEPS = '"Merging back into the shared database" in readme_documents/LOCAL_POSTGRES_SETUP.md'
+MERGE_STEPS = '"Merging back into the shared database" in SLEDGEHAMMER.md'
 SHELL = "this shell's environment"
 SERVER = "the server sledgehammer starts"
 COMMANDS = "the other sledgehammer commands"
@@ -543,8 +543,8 @@ def _warn(session: _Session, views: List[_View], rewrites: str = f"{CONN} and {P
             continue
         if where == session.secrets_label:
             print(f"WARNING: {var} is set in {where}, so it keeps winning for {who}: this switch rewrites only "
-                  f"{rewrites} there. Remove it from the secrets (see \"Rotating a secret\" in "
-                  f"readme_documents/SECRETS.md) to let the switch reach them.")
+                  f"{rewrites} there. Remove it from the secrets (see "
+                  f"\"Change a password or the passphrase\" in SLEDGEHAMMER.md) to let the switch reach them.")
         else:
             undo = "until you unset it" if where == SHELL else "until you remove it from that file"
             print(f"WARNING: {var} is set in {where}, so it keeps winning over this switch for {who} {undo}.")

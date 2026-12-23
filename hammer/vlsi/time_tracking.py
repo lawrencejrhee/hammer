@@ -17,8 +17,7 @@ the cache saves:
     `studio time-saved` and scripts/report_time_saved.py.
 
 The measuring itself (timing the tool around run_fn) stays in pd_cache.py,
-where the tool actually runs; this module only records and reports. See
-readme_documents/TIME_SAVED_TRACKER.md for usage and attribution semantics.
+where the tool actually runs; this module only records and reports.
 """
 
 from __future__ import annotations

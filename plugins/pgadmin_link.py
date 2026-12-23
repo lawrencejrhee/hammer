@@ -9,7 +9,7 @@ get_plugin_info dumps ``plugin.external_views``, which retains url_route-less
 items. So clicking "pgAdmin" opens it directly in a new tab, never hitting the
 iframe route (which pgAdmin's ``X-Frame-Options: SAMEORIGIN`` would blank out).
 
-pgAdmin listens on port 5050 (see PGADMIN_SETUP.md). The link is rendered in
+pgAdmin listens on port 5050. The link is rendered in
 your browser, which reaches pgAdmin through the same SSH tunnel you use for
 the Airflow UI, so ``localhost:5050`` is the correct host from the browser's
 point of view. Override with the ``PGADMIN_URL`` env var if it lives elsewhere.

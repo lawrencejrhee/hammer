@@ -48,7 +48,7 @@ def test_the_plan_and_the_warning_come_before_the_first_question(box) -> None:
     assert "  cache    alice@barney.example.edu:5544/sledgehammer_studio\n" \
            f"       ->  alice@localhost:{box.port}/sledgehammer_studio" in plan
     assert "WARNING: DAG run history and cached results stay on barney.example.edu:5544." in plan
-    assert "Merging back into the shared database" in plan and "LOCAL_POSTGRES_SETUP.md" in plan
+    assert "Merging back into the shared database" in plan and "SLEDGEHAMMER.md" in plan
     assert f"Your local Postgres is created in {box.pg_root}" in plan
 
 
