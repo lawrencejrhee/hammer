@@ -996,6 +996,21 @@ def _cmd_buildfile(args, again=False) -> int:
     return 0
 
 
+def _from_airflow(*a) -> str:
+    """What an airflow command that reads the database prints, or an exit that says why it could not."""
+    rc, out, err = _airflow(*a)
+    if rc == 0:
+        return out
+    if "does not exist in 'dag' table" in out + err:
+        sys.exit(f"[sledgehammer] Airflow knows no {a[2]}. It reads a new design some time after\n"
+                 f"  sledgehammer buildfile. The designs that have runs are listed by:  sledgehammer runs")
+    if "initialize the database" in out + err:
+        sys.exit("[sledgehammer] there are no runs, as no server has used this Airflow database yet.\n"
+                 "  Start one with:  sledgehammer")
+    sys.exit(f"[sledgehammer] could not read the runs from the Airflow database: {_airflow_error(rc, out, err)}\n"
+             f"  Check the database with:  sledgehammer postgres show")
+
+
 def _cmd_status(args, list_only=False) -> int:
     import argparse
     import getpass
@@ -1008,13 +1023,13 @@ def _cmd_status(args, list_only=False) -> int:
     if a.design:
         dag_ids = [f"sledgehammer_{a.design}_{user}"]
     else:
-        _, out, _ = _airflow("dags", "list", "-o", "plain")
+        out = _from_airflow("dags", "list", "-o", "plain")
         # match the _<user> suffix, not a substring: user "u" must not see
         # sledgehammer_Top_uma. Airflow can list one DAG many times, so keep each once.
         dag_ids = list(dict.fromkeys(l.split()[0] for l in out.splitlines()
                                      if l.startswith("sledgehammer_") and l.split()[0].endswith(f"_{user}")))
     for dag_id in dag_ids:
-        _, out, _ = _airflow("dags", "list-runs", dag_id, "-o", "plain")
+        out = _from_airflow("dags", "list-runs", dag_id, "-o", "plain")
         rows = [l.split() for l in out.splitlines()[1:] if l.split()]
         rows = [r for r in rows if len(r) >= 3][:a.n]
         if not rows:
