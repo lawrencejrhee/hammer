@@ -879,6 +879,11 @@ def run_control_keys(db: Mapping[str, Any]) -> FrozenSet[str]:
     return RUN_CONTROL_KEYS | submit | named
 
 
+def dependency_record(obj_dir: str, block: Optional[str] = None) -> str:
+    """The file that keeps what the stages last ran with: one per design, or one per block of a hierarchical design."""
+    return os.path.join(obj_dir, f"master_database-{block}.json" if block else "master_database.json")
+
+
 class HammerDatabase:
     """
     Define a database which is composed of a set of overridable configs.
@@ -1430,15 +1435,18 @@ class HammerDatabase:
         clobbers it (a collision, a bad run, a fat-fingered edit) erases the
         dependency state with no way back. The mirror stores each write as a
         content-hashed pd_artifacts row (append-only history) plus the
-        master_databases row for the design, so any prior state is
-        recoverable. Best-effort: database trouble must never fail a flow
-        that already succeeded on disk.
+        master_databases row for the design, or for <design>/<block> in a
+        hierarchical design, so any prior state is recoverable. Best-effort:
+        database trouble must never fail a flow that already succeeded on disk.
         """
         if os.environ.get("HAMMER_PD_CACHE", "").strip().lower() in ("", "0", "false", "no", "off"):
             return
         design = os.environ.get("HAMMER_AIRFLOW_DESIGN", "")
         if not design:
             return
+        block = master_path.stem.partition("-")[2]
+        if block:
+            design = f"{design}/{block}"
         try:
             from hammer.vlsi import pd_store
             contents = json.loads(contents_str)
@@ -1480,6 +1488,30 @@ class HammerDatabase:
         master_path.write_text(master_db_contents_str)
         print(f"Updated Database exported to {master_path}")
         self._mirror_master_to_db(master_path, master_db_contents_str)
+
+    def mark_from_stage(self, stage: str, filename: str) -> None:
+        """
+        Set NeedsToReRun True for stage and every stage after it in another block's record. Without a readable record
+        that block runs again anyway.
+
+        :param stage: The first stage to mark
+        :param filename: The record of that block
+        """
+        master_path = Path(filename)
+        try:
+            contents = json.loads(master_path.read_text())
+        except (FileNotFoundError, ValueError):
+            return
+        marked = [stage]
+        for name in marked:
+            marked += [later.name for later in self.stageGraph.stageDict[name].next if later.name not in marked]
+        if not isinstance(contents, dict) or all(contents.get(name + ".needsToRerun") is True for name in marked):
+            return
+        contents.update({name + ".needsToRerun": True for name in marked})
+        print(f"setting NeedsToReRun True for {stage} and every later stage in {master_path}")
+        contents_str = json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
+        master_path.write_text(contents_str)
+        self._mirror_master_to_db(master_path, contents_str)
 
 def load_config_from_string(contents: str, is_yaml: bool, path: str = "unspecified") -> dict:
     """

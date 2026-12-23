@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, NoReturn, Op
 
 import yaml
 
+from hammer.config import dependency_record
 from hammer.shell import project_mode, sledgehammer_cli
 from hammer.shell.project_mode import KEY
 
@@ -350,6 +351,21 @@ def _time(path: str) -> int:
         return 0
 
 
+def _blocks_without_record(build: Build, done: Dict[str, List[str]]) -> List[str]:
+    """The first finished stage of each block that the block's own record does not hold, such as par-Core."""
+    found: Dict[str, str] = {}
+    for stage in STAGES:
+        for name in (os.path.basename(os.path.dirname(output)) for output in done[stage]):
+            block = name[len(stage) + 1:]
+            try:
+                kept = json.loads(_text(dependency_record(build.obj_dir, block))).get(f"{stage}.needsToRerun") is False
+            except (OSError, ValueError, AttributeError):
+                kept = False
+            if not kept:
+                found.setdefault(block, name)
+    return list(found.values())
+
+
 def _finished(build: Build, mode: str) -> List[str]:
     """What the next run in this mode does with the build's finished stages."""
     hammer_d = _text(os.path.join(build.obj_dir, "hammer.d"))
@@ -359,12 +375,14 @@ def _finished(build: Build, mode: str) -> List[str]:
                     if path[len(build.obj_dir):] in hammer_d] for stage in STAGES}
     if not done["syn"]:
         return []
-    # The modules of a hierarchical build share one record per stage, so SledgeHammer goes by its cache for them.
     modules = os.path.basename(os.path.dirname(done["syn"][0])) != "syn-rundir"
     if modules and mode == "sledgehammer":
-        return ["a stage of a block runs again unless the cache has its result"]
+        again = _blocks_without_record(build, done)
+        if again:
+            return [f"{', '.join(again)} and later stages run once more: SledgeHammer has no record of the last run"]
     try:
-        records = json.loads(_text(os.path.join(build.obj_dir, "master_database.json")))
+        records = dict.fromkeys((f"{s}.needsToRerun" for s in STAGES), False) if modules \
+            else json.loads(_text(dependency_record(build.obj_dir)))
     except (OSError, ValueError):
         records = {}
     if mode == "sledgehammer":

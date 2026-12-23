@@ -122,11 +122,11 @@ def apply(driver: Any) -> bool:
     return True
 
 
-def forget_stage_records(driver: Any, stage: str, run_dir: str) -> None:
-    """Mark stage needs-rerun in an existing master_database.json and remove run_dir's resume marker,
+def forget_stage_records(driver: Any, stage: str, run_dir: str, record: str) -> None:
+    """Mark stage needs-rerun in record, when that file exists, and remove run_dir's resume marker,
     so another build_system cannot skip to or resume from this run's outputs."""
     from hammer.vlsi.substep_resume import MARKER_NAME
-    master = Path(driver.obj_dir) / "master_database.json"
+    master = Path(record)
     try:
         if master.is_file():
             contents = json.loads(master.read_text())

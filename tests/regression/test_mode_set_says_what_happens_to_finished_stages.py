@@ -103,7 +103,21 @@ def test_blocks_that_ran_in_hammer_mode_run_again_in_sledgehammer_mode(blocks) -
     blocks.type("mode set hammer")
     blocks.type("make redo-par-suba")
     out = blocks.type("mode set sledgehammer")
-    assert "build/top: a stage of a block runs again unless the cache has its result" in out
+    assert "build/top: par-suba and later stages run once more" in out
+
+
+def test_blocks_that_sledgehammer_ran_last_do_not_run_once_more(blocks) -> None:
+    blocks.type("mode set hammer")
+    assert "run once more" not in blocks.type("mode set sledgehammer")
+
+
+def test_blocks_that_shared_one_record_run_once_more(blocks) -> None:
+    (blocks.obj / "master_database-top.json").rename(blocks.obj / "master_database.json")
+    for block in ("suba", "subb"):
+        (blocks.obj / f"master_database-{block}.json").unlink()
+    blocks.type("mode set hammer")
+    out = blocks.type("mode set sledgehammer")
+    assert "build/top: syn-suba, syn-subb, syn-top and later stages run once more" in out
 
 
 def test_a_stage_that_failed_after_it_had_finished_once_is_named(built) -> None:

@@ -35,7 +35,7 @@ from typing import List, Dict, Tuple, Any, Callable, Optional, Union, cast
 
 from hammer.utils import add_dicts, deeplist, deepdict, get_or_else, check_function_type
 
-from hammer.config import HammerJSONEncoder
+from hammer.config import HammerJSONEncoder, dependency_record
 from hammer.logging import HammerVLSILoggingContext
 from .submit_command import output_file_visible
 
@@ -157,9 +157,9 @@ def _pegasus_lvs_verdict(run_dir: str, top_module: str,
     return "NOT COMPARED", source + ": the Run Result is neither MATCH nor MISMATCH (see the tool log)"
 
 
-def _recorded_rtl_fingerprint(obj_dir: str) -> Optional[str]:
+def _recorded_rtl_fingerprint(record: str) -> Optional[str]:
     try:
-        with open(os.path.join(obj_dir, "master_database.json")) as f:
+        with open(record) as f:
             value = json.load(f).get("vlsi.rtl_fingerprint_sha256")
     except (OSError, ValueError, AttributeError):
         return None
@@ -306,6 +306,9 @@ class CLIDriver:
         self.formal_rundir = "" # type: Optional[str]
         self.timing_rundir = "" # type: Optional[str]
         self.pcb_rundir = ""  # type: Optional[str]
+        # The block of a hierarchical design that the current action works on, and the blocks right above each block.
+        self._block = None  # type: Optional[str]
+        self._blocks_above = {}  # type: Dict[str, List[str]]
         self.force_rerun = False  # type: bool
         # True when the user passed --from_step/--to_step/--only_step etc.;
         # automatic substep resume defers to explicit flow control.
@@ -707,8 +710,10 @@ class CLIDriver:
                 post_run_func(driver)
 
         def action(driver: HammerDriver, append_error_func: Callable[[str], None]) -> Optional[dict]:
+            self._block = None
             if pre_action_func is not None:
                 pre_action_func(driver)
+            record = dependency_record(driver.obj_dir, self._block)
 
             # If the driver didn't successfully load, return None.
             # Note the step/hook priority is (in order of lowest to highest):
@@ -763,14 +768,14 @@ class CLIDriver:
                     driver.log.error(f"RTL file not found: {e.filename}")
                     return None
                 # Stages that read syn's outputs instead of the RTL keep the fingerprint recorded with those outputs.
-                recorded = _recorded_rtl_fingerprint(driver.obj_dir)
+                recorded = _recorded_rtl_fingerprint(record)
                 if recorded is not None:
                     if recorded.startswith("bytes:"):
                         # A byte-hash fingerprint's collateral fingerprint also covers the include dirs.
                         rtl_include_walk = list(driver.database.get_setting("synthesis.inputs.include_dirs", nullvalue=[]))
                     driver.database.set_setting("vlsi.rtl_fingerprint_sha256", recorded)
                     driver.log.warning(f"RTL file not found: {e.filename}. Running {action_type} with the RTL "
-                                       "fingerprint recorded in master_database.json.")
+                                       f"fingerprint recorded in {os.path.basename(record)}.")
                 else:
                     driver.log.warning(f"RTL file not found: {e.filename}. Running {action_type} "
                                        "without the RTL fingerprint.")
@@ -797,7 +802,7 @@ class CLIDriver:
                 else:
                     post_load_func_checked(driver)
                 assert driver.syn_tool is not None, "load_synthesis_tool was unsuccessful"
-                legacy_hammer.forget_stage_records(driver, "syn", driver.syn_tool.run_dir)
+                legacy_hammer.forget_stage_records(driver, "syn", driver.syn_tool.run_dir, record)
                 success, output = driver.run_synthesis(
                         driver.syn_tool.get_tool_hooks() + \
                         driver.tech.get_tech_syn_hooks(driver.syn_tool.name) + \
@@ -819,7 +824,7 @@ class CLIDriver:
                 else:
                     post_load_func_checked(driver)
                 assert driver.par_tool is not None, "load_par_tool was unsuccessful"
-                legacy_hammer.forget_stage_records(driver, "par", driver.par_tool.run_dir)
+                legacy_hammer.forget_stage_records(driver, "par", driver.par_tool.run_dir, record)
                 success, output = driver.run_par(
                         driver.par_tool.get_tool_hooks() + \
                         driver.tech.get_tech_par_hooks(driver.par_tool.name) + \
@@ -836,7 +841,7 @@ class CLIDriver:
                                             add_key_history(self.get_full_config(driver, output), key_history))
             elif action_type == "synthesis" or action_type == "syn":
                 print(driver.obj_dir)
-                run_stage = driver.database.stage_change_check(stage = "syn", filename = driver.obj_dir + "/master_database.json", force = self.force_rerun or self._explicit_flow_control)
+                run_stage = driver.database.stage_change_check(stage = "syn", filename = record, force = self.force_rerun or self._explicit_flow_control)
                 if not run_stage:
                     # stage_change_check says nothing changed. Normally we'd just return.
                     # But the local rundir may have been wiped (cleanup, fresh checkout, etc.),
@@ -850,10 +855,10 @@ class CLIDriver:
                     if skipped is not None:
                         return skipped
                     driver.log.warning("syn is unchanged, but syn-output.json is missing and the PD cache has no copy; running syn.")
-                    run_stage = driver.database.stage_change_check(stage = "syn", filename = driver.obj_dir + "/master_database.json", force = True, config_json = pre_tool_config)
+                    run_stage = driver.database.stage_change_check(stage = "syn", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_synthesis_tool(get_or_else(self.syn_rundir, "")):
-                        driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "syn", filename = record)
                         return None
                     else:
                         post_load_func_checked(driver)
@@ -930,7 +935,7 @@ class CLIDriver:
                     # If this process dies uncatchably (SIGKILL, OOM, power),
                     # the master otherwise still claims the last commit and the
                     # next invocation would skip, stranding the recompute.
-                    driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json", reason = "pending")
+                    driver.database.revert_rerun(stage = "syn", filename = record, reason = "pending")
                     try:
                         success, output = cache_or_run(
                             driver, "synthesis",
@@ -949,7 +954,7 @@ class CLIDriver:
                         # and push the newest checkpoint for cross-machine
                         # resume before re-raising.
                         try:
-                            driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "syn", filename = record)
                         except Exception:
                             pass
                         substep_resume.push_checkpoint_db(
@@ -957,7 +962,7 @@ class CLIDriver:
                             "genus.log", module=resume_module)
                         raise
                     if not success:
-                        driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "syn", filename = record)
                         driver.log.error("Synthesis tool did not succeed")
                         substep_resume.push_checkpoint_db(
                             driver, "synthesis", driver.syn_tool.run_dir,
@@ -973,7 +978,7 @@ class CLIDriver:
                     # (genus's fill_outputs tolerates the missing files). Fail
                     # it cleanly so the next plain run auto-resumes.
                     if self._explicit_flow_control and not getattr(driver.syn_tool, "ran_write_outputs", True):
-                        driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "syn", filename = record)
                         substep_resume.push_checkpoint_db(
                             driver, "synthesis", driver.syn_tool.run_dir,
                             "genus.log", module=resume_module)
@@ -989,12 +994,13 @@ class CLIDriver:
                     _scan = scans[-1] if scans else error_scan.scan_and_report(
                         driver, "synthesis", driver.syn_tool.run_dir, "genus.log")
                     if _scan and _scan.get("fatal"):
-                        driver.database.revert_rerun(stage = "syn", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "syn", filename = record)
                         substep_resume.push_checkpoint_db(
                             driver, "synthesis", driver.syn_tool.run_dir,
                             "genus.log", module=resume_module)
                         return None
                     post_run_func_checked(driver)
+                    self._mark_blocks_above(driver)
                     driver.database.commit_master_database()
                     substep_resume.clear_checkpoint_db(driver, "synthesis", rundir=driver.syn_tool.run_dir)
                     if resume_plan is not None and tool_ran:
@@ -1017,7 +1023,7 @@ class CLIDriver:
                         dump_config_to_yaml_file(os.path.join(driver.syn_tool.run_dir, "syn-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
             elif action_type == "par":
-                run_stage = driver.database.stage_change_check(stage = "par", filename = driver.obj_dir + "/master_database.json", force = self.force_rerun or self._explicit_flow_control)
+                run_stage = driver.database.stage_change_check(stage = "par", filename = record, force = self.force_rerun or self._explicit_flow_control)
                 if not run_stage:
                     # stage_change_check says nothing changed. Try cache restore in case
                     # local par-rundir was wiped (see syn branch for full rationale).
@@ -1029,10 +1035,10 @@ class CLIDriver:
                     if skipped is not None:
                         return skipped
                     driver.log.warning("par is unchanged, but par-output.json is missing and the PD cache has no copy; running par.")
-                    run_stage = driver.database.stage_change_check(stage = "par", filename = driver.obj_dir + "/master_database.json", force = True, config_json = pre_tool_config)
+                    run_stage = driver.database.stage_change_check(stage = "par", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_par_tool(get_or_else(self.par_rundir, "")):
-                        driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "par", filename = record)
                         return None
                     else:
                         post_load_func_checked(driver)
@@ -1105,7 +1111,7 @@ class CLIDriver:
                     # If this process dies uncatchably (SIGKILL, OOM, power),
                     # the master otherwise still claims the last commit and the
                     # next invocation would skip, stranding the recompute.
-                    driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json", reason = "pending")
+                    driver.database.revert_rerun(stage = "par", filename = record, reason = "pending")
                     try:
                         success, output = cache_or_run(
                             driver, "par",
@@ -1118,7 +1124,7 @@ class CLIDriver:
                         )
                     except BaseException:
                         try:
-                            driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "par", filename = record)
                         except Exception:
                             pass
                         substep_resume.push_checkpoint_db(
@@ -1126,7 +1132,7 @@ class CLIDriver:
                             "innovus.log", module=par_resume_module)
                         raise
                     if not success:
-                        driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "par", filename = record)
                         driver.log.error("Place-and-route tool did not succeed")
                         substep_resume.push_checkpoint_db(
                             driver, "par", driver.par_tool.run_dir,
@@ -1138,7 +1144,7 @@ class CLIDriver:
                                 "without step flags to auto-resume from there.")
                         return None
                     if self._explicit_flow_control and not getattr(driver.par_tool, "ran_write_design", True):
-                        driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "par", filename = record)
                         substep_resume.push_checkpoint_db(
                             driver, "par", driver.par_tool.run_dir,
                             "innovus.log", module=par_resume_module)
@@ -1151,12 +1157,13 @@ class CLIDriver:
                     _scan = scans[-1] if scans else error_scan.scan_and_report(
                         driver, "par", driver.par_tool.run_dir, "innovus.log")
                     if _scan and _scan.get("fatal"):
-                        driver.database.revert_rerun(stage = "par", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "par", filename = record)
                         substep_resume.push_checkpoint_db(
                             driver, "par", driver.par_tool.run_dir,
                             "innovus.log", module=par_resume_module)
                         return None
                     post_run_func_checked(driver)
+                    self._mark_blocks_above(driver)
                     driver.database.commit_master_database()
                     substep_resume.clear_checkpoint_db(driver, "par", rundir=driver.par_tool.run_dir)
                     if par_resume_plan is not None and par_tool_ran:
@@ -1177,7 +1184,7 @@ class CLIDriver:
                         dump_config_to_yaml_file(os.path.join(driver.par_tool.run_dir, "par-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
             elif action_type == "drc":
-                run_stage = legacy or driver.database.stage_change_check(stage = "drc", filename = driver.obj_dir + "/master_database.json", force = self.force_rerun)
+                run_stage = legacy or driver.database.stage_change_check(stage = "drc", filename = record, force = self.force_rerun)
                 if not run_stage:
                     # Unchanged: return the saved drc-output.json as syn and par do, or run drc again when it is gone.
                     pre_tool_config = driver.database.get_database_json()
@@ -1188,24 +1195,24 @@ class CLIDriver:
                     if skipped is not None:
                         return skipped
                     driver.log.warning("drc is unchanged, but drc-output.json is missing; running drc.")
-                    run_stage = driver.database.stage_change_check(stage = "drc", filename = driver.obj_dir + "/master_database.json", force = True, config_json = pre_tool_config)
+                    run_stage = driver.database.stage_change_check(stage = "drc", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_drc_tool(get_or_else(self.drc_rundir, "")):
                         if not legacy:
-                            driver.database.revert_rerun(stage = "drc", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "drc", filename = record)
                         return None
                     else:
                         post_load_func_checked(driver)
                     assert driver.drc_tool is not None, "load_drc_tool was unsuccessful"
                     if legacy:
-                        legacy_hammer.forget_stage_records(driver, "drc", driver.drc_tool.run_dir)
+                        legacy_hammer.forget_stage_records(driver, "drc", driver.drc_tool.run_dir, record)
                     success, output = driver.run_drc(
                             driver.drc_tool.get_tool_hooks() + \
                             driver.tech.get_tech_drc_hooks(driver.drc_tool.name) + \
                             list(extra_hooks or []))
                     if not success:
                         if not legacy:
-                            driver.database.revert_rerun(stage = "drc", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "drc", filename = record)
                         driver.log.error("DRC tool did not succeed")
                         return None
                     post_run_func_checked(driver)
@@ -1218,7 +1225,7 @@ class CLIDriver:
                         dump_config_to_yaml_file(os.path.join(driver.drc_tool.run_dir, "drc-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
             elif action_type == "lvs":
-                run_stage = legacy or driver.database.stage_change_check(stage = "lvs", filename = driver.obj_dir + "/master_database.json", force = self.force_rerun)
+                run_stage = legacy or driver.database.stage_change_check(stage = "lvs", filename = record, force = self.force_rerun)
                 if not run_stage:
                     # Unchanged: return the saved lvs-output.json (see drc above).
                     pre_tool_config = driver.database.get_database_json()
@@ -1229,19 +1236,19 @@ class CLIDriver:
                     if skipped is not None:
                         return skipped
                     driver.log.warning("lvs is unchanged, but lvs-output.json is missing; running lvs.")
-                    run_stage = driver.database.stage_change_check(stage = "lvs", filename = driver.obj_dir + "/master_database.json", force = True, config_json = pre_tool_config)
+                    run_stage = driver.database.stage_change_check(stage = "lvs", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_lvs_tool(get_or_else(self.lvs_rundir, "")):
                         if not legacy:
-                            driver.database.revert_rerun(stage = "lvs", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "lvs", filename = record)
                         return None
                     else:
                         post_load_func_checked(driver)
                     assert driver.lvs_tool is not None, "load_lvs_tool was unsuccessful"
                     if legacy:
-                        legacy_hammer.forget_stage_records(driver, "lvs", driver.lvs_tool.run_dir)
+                        legacy_hammer.forget_stage_records(driver, "lvs", driver.lvs_tool.run_dir, record)
                     else:
-                        driver.database.revert_rerun(stage = "lvs", filename = driver.obj_dir + "/master_database.json",
+                        driver.database.revert_rerun(stage = "lvs", filename = record,
                                                      reason = "pending")
                         _remove_pegasus_lvs_reports(driver.lvs_tool.run_dir, driver.lvs_tool.top_module)
                     success, output = driver.run_lvs(
@@ -1250,7 +1257,7 @@ class CLIDriver:
                             list(extra_hooks or []))
                     if not success:
                         if not legacy:
-                            driver.database.revert_rerun(stage = "lvs", filename = driver.obj_dir + "/master_database.json")
+                            driver.database.revert_rerun(stage = "lvs", filename = record)
                         driver.log.error("LVS tool did not succeed")
                         return None
                     # The tool exiting 0 is not a verdict. Calibre writes a
@@ -1269,7 +1276,7 @@ class CLIDriver:
                         verdict, detail = _pegasus_lvs_verdict(driver.lvs_tool.run_dir, driver.lvs_tool.top_module,
                                                                driver.log) or (None, "")
                     if verdict in ("NOT COMPARED", "INCORRECT"):
-                        driver.database.revert_rerun(stage = "lvs", filename = driver.obj_dir + "/master_database.json")
+                        driver.database.revert_rerun(stage = "lvs", filename = record)
                         driver.log.error(f"LVS report verdict is {verdict}{detail}")
                         return None
                     if verdict == "CORRECT":
@@ -1990,6 +1997,13 @@ class CLIDriver:
             del output_full["vlsi.builtins.is_complete"]
         return output_full
 
+    def _mark_blocks_above(self, driver: HammerDriver) -> None:
+        """Make the blocks above the current one, which are built from its layout, run again from syn."""
+        above = list(self._blocks_above.get(self._block or "", []))
+        for block in above:
+            above += [b for b in self._blocks_above.get(block, []) if b not in above]
+            driver.database.mark_from_stage("syn", dependency_record(driver.obj_dir, block))
+
     def _skip_path_output(self, driver: HammerDriver, stage_tag: str, run_dir: str, prefix: str,
                           post_run: Callable[[HammerDriver], None], restore: bool = True) -> Optional[dict]:
         """
@@ -2192,6 +2206,7 @@ class CLIDriver:
                 base_project_config = [[]]  # type: List[List[dict]]
 
                 def syn_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.syn_rundir = os.path.join(d.obj_dir, "syn-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2201,6 +2216,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def par_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.par_rundir = os.path.join(d.obj_dir, "par-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2208,6 +2224,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def drc_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.drc_rundir = os.path.join(d.obj_dir, "drc-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2215,6 +2232,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def lvs_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.lvs_rundir = os.path.join(d.obj_dir, "lvs-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2222,6 +2240,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def sim_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.sim_rundir = given_sim_rundir or os.path.join(d.obj_dir, "sim-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2229,6 +2248,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def power_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.power_rundir = given_power_rundir or os.path.join(d.obj_dir, "power-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2236,6 +2256,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def formal_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.formal_rundir = given_formal_rundir or os.path.join(d.obj_dir, "formal-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2243,6 +2264,7 @@ class CLIDriver:
                     d.update_project_configs(deeplist(base_project_config[0]) + [config])
 
                 def timing_pre_func(d: HammerDriver) -> None:
+                    self._block = module
                     self.timing_rundir = given_timing_rundir or os.path.join(d.obj_dir, "timing-{module}".format(
                         module=module))  # TODO(edwardw): fix this ugly os.path.join; it doesn't belong here.
                     # TODO(edwardw): remove ugly hack to store stuff in parent context
@@ -2323,6 +2345,9 @@ class CLIDriver:
 
         # If we are in hierarchical mode, also generate an auto that can run the whole flow.
         if len(hierarchical_settings) > 0:
+            self._blocks_above = {module: edges[0] for module, edges in
+                                  driver.get_hierarchical_dependency_graph().items()}
+
             def auto_action(driver: HammerDriver, append_error_func: Callable[[str], None]) -> Optional[dict]:
                 log = driver.log.context("CLIDriver_auto")
                 output = {}  # type: dict
