@@ -510,8 +510,9 @@ def clear_checkpoint_db(driver: Any, stage_tag: str,
                         rundir: Optional[str] = None) -> int:
     """Drop this stage's database checkpoints once it commits successfully.
 
-    Clears the current stage key, plus every key in this rundir's attempt
-    lineage (the marker's key_history): the usual fix-the-config-then-succeed
+    Clears the stage key in this rundir's marker (the current one when there
+    is no marker), plus every key in the rundir's attempt lineage (the
+    marker's key_history): the usual fix-the-config-then-succeed
     flow sweeps the rows its own broken predecessors pushed, while a teammate
     debugging a different config of the same design keeps their row (their
     keys are not in this rundir's lineage). Never raises; returns rows
@@ -519,14 +520,12 @@ def clear_checkpoint_db(driver: Any, stage_tag: str,
     try:
         if not _db_enabled(driver):
             return 0
-        key = _stage_key(driver, stage_tag)
+        marker = (read_marker(rundir) if rundir else None) or {}
+        # After a block of a hierarchical design, the driver's settings are its parent's again.
+        key = marker.get("stage_key") or _stage_key(driver, stage_tag)
         if key is None:
             return 0
-        keys = [key]
-        if rundir:
-            marker = read_marker(rundir)
-            if marker:
-                keys += [k for k in marker.get("key_history", []) if k not in keys]
+        keys = [key] + [k for k in marker.get("key_history", []) if k != key]
         from hammer.vlsi import pd_store
         n = 0
         for k in keys:
