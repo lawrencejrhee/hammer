@@ -366,6 +366,8 @@ _WATCH_TRIES = 10
 _NO_SCHEDULER_POLLS = 3
 # Polls between scheduler checks while one is alive, since each check is another airflow command.
 _SCHEDULER_CHECK_EVERY = 4
+# Seconds that `sledgehammer run` waits for Airflow to read the DAG of a design that is new to it.
+_NEW_DAG_WAIT = 180
 
 
 class _AirflowFailed(Exception):
@@ -397,6 +399,42 @@ def _scheduler_alive():
     if rc == 0:
         return True
     return False if "No alive jobs found" in err + out else None
+
+
+def _end_by_ctrl_c(message):
+    """Say this and end the way Ctrl-C ends any command, so that a shell loop over designs ends too."""
+    import signal
+    sys.stdout.flush()
+    print(message, file=sys.stderr, flush=True)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def _trigger(dag_id, run_id, conf):
+    """Start the run, or exit saying why not; waits while Airflow has yet to read the DAG of a new design."""
+    deadline = None
+    try:
+        while True:
+            rc, _, err = _airflow("dags", "trigger", dag_id, "-r", run_id, "-c", json.dumps(conf))
+            if rc == 0:
+                return
+            if "DagNotFound" not in err:
+                sys.stderr.write(err)
+                sys.exit("[sledgehammer] trigger failed")
+            if deadline is None:
+                if _scheduler_alive() is False:
+                    sys.exit(f"[sledgehammer] trigger failed: Airflow has not read {dag_id} yet, and no Airflow\n"
+                             f"  scheduler is alive. Start the stack with sledgehammer, then type this again.")
+                print(f"[sledgehammer] Airflow has not read {dag_id} yet; waiting for it", flush=True)
+                deadline = time.monotonic() + _NEW_DAG_WAIT
+            elif time.monotonic() >= deadline:
+                sys.exit(f"[sledgehammer] trigger failed: Airflow has not read {dag_id} in {_NEW_DAG_WAIT} s.\n"
+                         f"  See whether its file loads with: sledgehammer dags list-import-errors\n"
+                         f"  If it does, restart the stack once no stage is running. It reads all designs then.")
+            time.sleep(5)
+    except KeyboardInterrupt:
+        _end_by_ctrl_c(f"\n[sledgehammer] stopped. In case the run was started already, this stops it:\n"
+                       f"  sledgehammer cancel {run_id}")
 
 
 def _task_states(dag_id, run_id):
@@ -1027,11 +1065,7 @@ def _cmd_run(args) -> int:
             conf[k] = v
             conf["steps_stage"] = a.steps_stage
     run_id = a.run_id or f"cli_{int(time.time())}"
-    rc, _, err = _airflow("dags", "trigger", dag_id, "-r", run_id,
-                          "-c", json.dumps(conf))
-    if rc != 0:
-        sys.stderr.write(err)
-        sys.exit("[sledgehammer] trigger failed")
+    _trigger(dag_id, run_id, conf)
     print(f"[sledgehammer] {dag_id} run {run_id} triggered: "
           f"{' '.join(actions)}", flush=True)
     # Airflow pauses a DAG when it first reads it, which it has by the time that a trigger works.
