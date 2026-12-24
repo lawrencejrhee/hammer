@@ -202,7 +202,9 @@ def _setup_secrets() -> None:
             f"environment.\n"
             f"          airflow.cfg ships with blank secrets, so Airflow cannot "
             f"start without them.\n"
-            f"          Create them:  ./scripts/sledge-secrets-create.sh\n"
+            f"          Create them for your own Postgres:  sledgehammer postgres use local\n"
+            f"          (if its folder is not ~/.sledgehammer/postgres, with env SLEDGE_PG_DIR=<folder> before it)\n"
+            f"          or for one that you name:           sledgehammer postgres configure\n"
             f"          (or point SLEDGE_SECRETS_FILE at an existing .gpg file).")
 
     if not shutil.which("gpg"):

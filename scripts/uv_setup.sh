@@ -97,6 +97,7 @@ PG_LOCAL="$HOME/pg_local"
 LIBNSL_LOCAL="$HOME/libnsl_local"
 SECRETS_DIR="$REPO/.sledgehammer"
 SECRETS_FILE="${SLEDGE_SECRETS_FILE:-$SECRETS_DIR/airflow-secrets.env.gpg}"
+case "$SECRETS_FILE" in "~/"*) SECRETS_FILE="$HOME/${SECRETS_FILE#"~/"}" ;; esac
 AIRFLOW_VERSION="${AIRFLOW_VERSION:-3.1.8}"
 EDGE3_VERSION="${EDGE3_VERSION:-3.1.0}"
 PYVER="${PYVER:-3.11}"
@@ -503,7 +504,7 @@ if [ -f "$SECRETS_FILE" ]; then
 elif [ ! -t 0 ]; then
     echo "  no tty, skipping. Create one later: ./scripts/sledge-local-postgres.sh"
 else
-    read -rp "  set up a local Postgres for SledgeHammer now? [Y/n]: " DO_LOCAL_PG
+    read -rp "  set up a local Postgres for SledgeHammer now? [Y/n]: " DO_LOCAL_PG || { echo; DO_LOCAL_PG=n; }
     case "$DO_LOCAL_PG" in
         [nN]|[nN][oO])
             echo "  skipped. Create one later: sledgehammer postgres use local"
@@ -526,20 +527,28 @@ fi
 
 if [ -z "$_lab" ]; then
 step "secrets (committed airflow.cfg ships blank; create the encrypted env)"
+# The command that makes them later, with a Postgres folder of your own, which another terminal does not know.
+_use_local="sledgehammer postgres use local"
+[ "${SLEDGE_PG_DIR:-$HOME/.sledgehammer/postgres}" = "$HOME/.sledgehammer/postgres" ] \
+    || _use_local="env SLEDGE_PG_DIR=$(printf %q "$SLEDGE_PG_DIR") $_use_local"
+_later="$_use_local"
+[ -n "$_local_pg" ] || _later="$_later, or for a Postgres that you have: sledgehammer postgres configure"
 if [ -f "$SECRETS_FILE" ]; then
     echo "already present: $SECRETS_FILE"
 elif [ ! -t 0 ]; then
     # No terminal to answer a prompt from (a script, a provisioning hook, a CI
     # job). Do not fail the whole install at the last step; say what to do.
     echo "  no tty, skipping the secrets prompt. Airflow won't start until these exist."
-    echo "  create them later: ./scripts/sledge-secrets-create.sh"
+    echo "  create them later: $_later"
 else
-    read -rp "  set up Postgres secrets now? [Y/n]: " DO_SECRETS
+    read -rp "  set up Postgres secrets now? [Y/n]: " DO_SECRETS || { echo; DO_SECRETS=n; }
     if [[ "$DO_SECRETS" == [nN] || "$DO_SECRETS" == [nN][oO] ]]; then
         echo "  skipped. Airflow won't start until these exist."
-        echo "  create them later: ./scripts/sledge-secrets-create.sh"
+        echo "  create them later: $_later"
+    elif ! PATH="$PATH:$_path_before_cleanup" "$REPO/scripts/sledge-secrets-create.sh"; then
+        echo "  no secrets were made. Airflow won't start until these exist."
+        echo "  create them later: $_later"
     else
-        PATH="$PATH:$_path_before_cleanup" "$REPO/scripts/sledge-secrets-create.sh"
         if [ -n "$_local_pg" ]; then
             # postgres.env beside the secrets is where studio and hammer-vlsi outside Airflow find this Postgres.
             SLEDGE_SECRETS_FILE="$SECRETS_FILE" "$REPO/.venv/bin/python" -I -c \
@@ -550,6 +559,21 @@ else
     fi
 fi
 fi
+
+# What a setup without secrets still lacks, and the command for it.
+_no_secrets() {
+    if [ -n "$_local_pg" ]; then
+        echo "Airflow and your own Postgres are installed, but the secrets that connect them are missing."
+        echo "Make them with:"
+        echo "    $_use_local"
+    else
+        echo "Airflow is installed but has no database yet. Make your own Postgres with:"
+        echo "    $_use_local"
+        echo "or name one that you have with:"
+        echo "    sledgehammer postgres configure"
+    fi
+    echo "Then start the stack from any directory with:"
+}
 
 step "done"
 _first="Type this first in every terminal, this one too:
@@ -568,9 +592,7 @@ if [ -f "$SECRETS_FILE" ]; then
     echo "Then start the stack from any directory with:"
 else
     echo "$_first"
-    echo "Airflow is installed but has no database yet. Make your own Postgres with"
-    echo "'sledgehammer postgres use local', or name one you have with 'sledgehammer"
-    echo "postgres configure'. Then start the stack from any directory with:"
+    _no_secrets
 fi
 cat <<EOF
     sledgehammer

@@ -79,6 +79,13 @@ def _refusal(res) -> str:
     return lines[0]
 
 
+def test_without_any_secrets_it_names_the_commands_that_make_them(tmp_path) -> None:
+    res = _launch(tmp_path, "1", **{CONN: ""})
+    assert res.returncode != 0 and not [marker for marker in STARTED if marker in res.stdout], res.stdout
+    for words in ("sledgehammer postgres use local", "env SLEDGE_PG_DIR=<folder>", "sledgehammer postgres configure"):
+        assert words in res.stderr
+
+
 def test_lite_without_the_jwt_secret_starts_nothing(tmp_path) -> None:
     line = _refusal(_launch(tmp_path, "1"))
     assert line.startswith(f"[secrets] ERROR: {JWT} is not set in the environment or airflow.cfg, so each Airflow "
