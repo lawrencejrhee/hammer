@@ -1086,7 +1086,11 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
             # failing test fails this task, not the compile. The conf keys are not task ids on purpose: a conf key
             # equal to a task id would make should_run_stage pull that task's upstream stages into the run.
             conf = context['dag_run'].conf or {}
-            selections = conf.get(f"tests_{stage}") or conf.get("sim_tests") or []
+
+            def chosen(key):
+                return [str(s).strip() for s in conf.get(key) or [] if str(s).strip()]
+
+            selections = chosen(f"tests_{stage}") or chosen("sim_tests")
             if should_run_stage(stage, context) and selections:
                 flags = ["-p", sim_out, "--sim_rundir", sim_run_dir]
                 for selection in selections:

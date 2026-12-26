@@ -58,15 +58,17 @@ def _suite_tests(suite: Dict[str, Any]) -> List[SimTest]:
 
 def select_tests(suites: Sequence[Dict[str, Any]], selections: Sequence[str]) -> List[SimTest]:
     """The tests that selections name, each once and in selection order. A selection is `suite`, `suite:all` or
-    `suite:test,test`."""
+    `suite:test,test`. Spaces around names and blank selections are ignored."""
     by_suite = {tests[0].suite: tests for tests in (_suite_tests(suite) for suite in suites)}
     chosen: Dict[Any, SimTest] = {}
     for selection in selections:
-        suite, _, names = selection.partition(":")
+        if not selection.strip():
+            continue
+        suite, _, names = (part.strip() for part in selection.partition(":"))
         if suite not in by_suite:
             raise SimTestError(f"no sim test suite named {suite!r}. Suites: {', '.join(sorted(by_suite))}")
         tests = {test.name: test for test in by_suite[suite]}
-        wanted = list(tests) if names in ("", "all") else [n for n in names.split(",") if n]
+        wanted = list(tests) if names in ("", "all") else [n.strip() for n in names.split(",") if n.strip()]
         unknown = [n for n in wanted if n not in tests]
         if unknown:
             raise SimTestError(f"suite {suite} has no test {', '.join(unknown)}. Tests: {', '.join(tests)}")
