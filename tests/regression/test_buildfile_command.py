@@ -19,7 +19,7 @@ def buildfile(tmp_path, monkeypatch):
     monkeypatch.setenv("HAMMER_DAGS_FOLDER", str(tmp_path / "dags"))
     monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path))
     monkeypatch.delenv("SLEDGE_DRYRUN", raising=False)
-    monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda: None)
+    monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda quiet: None)
 
     def run(*argv: str) -> int:
         monkeypatch.setattr(sys, "argv", ["sledgehammer", "buildfile", *argv])

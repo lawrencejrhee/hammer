@@ -19,17 +19,19 @@ def config(tmp_path, monkeypatch):
     return path
 
 
-@pytest.mark.parametrize("mode", ["hammer", "sledgehammer"])
-def test_mode_set_changes_the_config(config, monkeypatch, capsys, mode) -> None:
-    assert type_line(monkeypatch, f"mode set {mode}") == 0
-    assert config.read_text() == f"vlsi.core.build_system: {mode}\n"
-    assert f"the mode is now {mode}; it was make (set in tools.yml)" in capsys.readouterr().out
+@pytest.mark.parametrize("mode, said", [("hammer", "Hammer mode set\n"), ("sledgehammer", "Sledgehammer mode set\n")])
+def test_mode_set_changes_the_config_and_says_only_which_mode_is_set(config, monkeypatch, capsys, mode, said) -> None:
+    for _ in range(2):
+        assert type_line(monkeypatch, f"mode set {mode}") == 0
+        assert config.read_text() == f"vlsi.core.build_system: {mode}\n"
+        assert capsys.readouterr() == (said, "")
 
 
 @pytest.mark.parametrize("line", ["sledgehammer mode set hammer", "mode set Hammer"])
-def test_sledgehammer_in_front_or_a_capital_letter_does_the_same(config, monkeypatch, line) -> None:
+def test_sledgehammer_in_front_or_a_capital_letter_does_the_same(config, monkeypatch, capsys, line) -> None:
     assert type_line(monkeypatch, line) == 0
     assert config.read_text() == "vlsi.core.build_system: hammer\n"
+    assert capsys.readouterr() == ("Hammer mode set\n", "")
 
 
 @pytest.mark.parametrize("line, said", [

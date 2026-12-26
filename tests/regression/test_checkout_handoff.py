@@ -247,7 +247,7 @@ class TestProjectWithItsOwnHammer:
     def test_buildfile_ends_with_it(self, vlsi, tmp_path, monkeypatch, capfd, make_fails) -> None:
         with open("Makefile", "w") as f:
             f.write(f"buildfile:\n\t@{'false' if make_fails else 'true'}\n")
-        monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda: None)
+        monkeypatch.setattr(sledgehammer_cli, "_load_stack_env", lambda quiet: None)
         monkeypatch.setattr(sledgehammer_cli.sys, "argv", ["sledgehammer", "buildfile"])
         assert (sledgehammer_cli.main() != 0) == make_fails
         assert self._named(tmp_path, capfd.readouterr().out.splitlines()[-2:]) == (vlsi == "its own")

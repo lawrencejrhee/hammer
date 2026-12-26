@@ -24,8 +24,7 @@ def test_a_copy_changes_its_own_config_and_runs_in_its_own_folder(p, copy) -> No
     p.type(f"{copy} vlsi vlsi2", cwd=p.root.parent)
     first, there = files_in(p.root), p.root.parent / "vlsi2"
     age(there, 600)
-    out = p.type("mode set hammer", cwd=there)
-    assert "(set in tools.yml)" in out and f"build/top: copied or moved here from {p.obj}" in out
+    p.type("mode set hammer", cwd=there)
     p.type("make par", cwd=there)
     assert p.runs()[2:] == ["run_synthesis plain", "run_par plain"]
     assert f"--obj_dir {there}/build/top " in (there / "build" / "top" / "hammer.d").read_text()
@@ -37,7 +36,7 @@ def test_beside_a_build_that_the_copy_made_itself_the_copied_one_works_in_the_co
     first, there = files_in(p.root), p.root.parent / "vlsi2"
     p.type("make par OBJ_DIR=$PWD/build/new", cwd=there)
     settle(there / "build" / "new")
-    assert "build/new: finished stages are kept" in p.type("mode set hammer", cwd=there)
+    p.type("mode set hammer", cwd=there)
     p.type("make par OBJ_DIR=$PWD/build/new", cwd=there)
     assert len(p.runs()) == 4
     p.type("make redo-par", cwd=there)
@@ -46,7 +45,7 @@ def test_beside_a_build_that_the_copy_made_itself_the_copied_one_works_in_the_co
 
 def test_a_build_folder_with_a_new_name_starts_again_there(p) -> None:
     named = p.obj.rename(p.obj.parent / "big")
-    assert f"build/big: copied or moved here from {p.obj}, so make starts again" in p.type("mode set hammer")
+    p.type("mode set hammer")
     p.type("make par OBJ_DIR=$PWD/build/big")
     assert p.runs()[2:] == ["run_synthesis plain", "run_par plain"] and not p.obj.exists() and named.exists()
 
@@ -56,7 +55,7 @@ def test_a_moved_project_changes_both_ways(p) -> None:
     p.type("mode set hammer", cwd=there)
     p.type("make par", cwd=there)
     settle(there)
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer", cwd=there)
+    p.type("mode set sledgehammer", cwd=there)
     p.type("sledgehammer buildfile", cwd=there)
     assert [dag for dag in p.dags() if dag.exists()] == [there / "build" / "top" / "hammer_dag.py"]
     p.type("make par", cwd=there)
@@ -83,7 +82,7 @@ def test_a_config_that_has_a_new_name_in_the_copy_is_still_found_there(p) -> Non
     p.type(f"cp -r vlsi vlsi2 && {RENAMED}", cwd=p.root.parent)
     first, there = files_in(p.root), p.root.parent / "vlsi2"
     age(there, 600)
-    assert "(set in mine.yml)" in p.type("mode set hammer", cwd=there)
+    p.type("mode set hammer", cwd=there)
     p.type("make par", cwd=there)
     assert p.runs()[2:] == ["run_synthesis plain", "run_par plain"] and files_in(p.root) == first
 
@@ -91,8 +90,8 @@ def test_a_config_that_has_a_new_name_in_the_copy_is_still_found_there(p) -> Non
 def test_a_copy_whose_builds_were_put_aside_changes_its_own_config(p) -> None:
     p.type("cp -r vlsi vlsi2 && mv vlsi2/build vlsi2/old-builds", cwd=p.root.parent)
     first, there = files_in(p.root), p.root.parent / "vlsi2"
-    assert "(set in tools.yml)" in p.type("mode set hammer", cwd=there)
-    assert files_in(p.root) == first
+    p.type("mode set hammer", cwd=there)
+    assert "build_system: hammer " in (there / "tools.yml").read_text() and files_in(p.root) == first
 
 
 @pytest.fixture
@@ -142,9 +141,11 @@ def test_a_copy_whose_config_folder_has_a_new_name_leaves_the_first_one_alone(tm
 def test_a_kept_copy_of_the_build_folder_does_not_count(p) -> None:
     kept = shutil.copytree(p.obj, p.obj.parent / "top_kept")
     before = files_in(kept)
-    out = p.type("mode set hammer")
-    assert "build/top: finished stages are kept" in out and "top_kept" not in out
+    assert "top_kept" not in p.type("mode")
+    p.type("mode set hammer")
     assert files_in(kept) == before
+    p.type("make par")
+    assert len(p.runs()) == 2
 
 
 def test_a_run_in_the_first_one_does_not_hold_up_the_copy(tmp_path, monkeypatch) -> None:
@@ -154,7 +155,7 @@ def test_a_run_in_the_first_one_does_not_hold_up_the_copy(tmp_path, monkeypatch)
     (obj / ".sledgehammer-run.lock").write_text("{}")
     shutil.copytree(tmp_path / "vlsi", tmp_path / "vlsi2")
     monkeypatch.setenv("AIRFLOW_HOME", str(tmp_path / "airflow"))
-    monkeypatch.setattr(sledgehammer_cli, "_load_secrets", lambda: None)
+    monkeypatch.setattr(sledgehammer_cli, "_load_secrets", lambda quiet: None)
     monkeypatch.setattr(sledgehammer_cli, "_run_lock", lambda obj_dir: ("live", "a run works here"))
     monkeypatch.chdir(tmp_path / "vlsi2")
     assert type_line(monkeypatch, "mode set hammer") == 0

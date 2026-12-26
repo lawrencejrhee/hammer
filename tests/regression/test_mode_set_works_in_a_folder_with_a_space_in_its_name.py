@@ -28,6 +28,6 @@ def test_the_next_stage_runs_in_the_new_mode(p) -> None:
     p.type("./driver -p tools.yml -p design.yml --obj_dir build/top syn")
     p.type("./driver -p build/top/syn-rundir/syn-output-full.json -o build/top/par-input.json --obj_dir build/top "
            "syn-to-par")
-    assert "build/top: finished stages are kept" in p.type("mode set hammer")
+    p.type("mode set hammer")
     p.type("./driver -p build/top/par-input.json --obj_dir build/top par")
     assert p.runs() == ["run_synthesis sledge", "run_par plain"]

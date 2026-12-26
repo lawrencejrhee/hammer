@@ -253,11 +253,12 @@ def old_secrets() -> str:
             f"  Load those first, with: source {shlex.quote(venv_sh)}")
 
 
-def _load_secrets() -> None:
+def _load_secrets(quiet: bool = False) -> None:
     """Decrypt the same GPG secrets the launcher uses into the environment, so
     airflow passthrough commands can reach the metadata DB. No-op if there's no
     secrets file, apart from one stderr line whenever no metadata DB connection
-    ends up set, naming the airflow.cfg that Airflow then falls back to.
+    ends up set, naming the airflow.cfg that Airflow then falls back to; quiet
+    leaves that line out.
     """
     enc = _secrets_file()
     # reuse-already-loaded secrets: skip a redundant decrypt (and passphrase
@@ -267,8 +268,9 @@ def _load_secrets() -> None:
     cfg = os.environ.get("AIRFLOW_CONFIG") or os.path.join(
         os.environ.get("AIRFLOW_HOME", REPO), "airflow.cfg")
     if not os.path.exists(enc):
-        print(f"[sledgehammer] no secrets file at {enc} and AIRFLOW__DATABASE__SQL_ALCHEMY_CONN "
-              f"is unset, so Airflow falls back to sql_alchemy_conn in {cfg}.", file=sys.stderr)
+        if not quiet:
+            print(f"[sledgehammer] no secrets file at {enc} and AIRFLOW__DATABASE__SQL_ALCHEMY_CONN "
+                  f"is unset, so Airflow falls back to sql_alchemy_conn in {cfg}.", file=sys.stderr)
         return
     try:
         if sys.stdin.isatty():
@@ -300,7 +302,7 @@ def _load_secrets() -> None:
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
         os.environ[key] = val
-    if not os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"):
+    if not quiet and not os.environ.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"):
         print(f"[sledgehammer] {enc} does not set AIRFLOW__DATABASE__SQL_ALCHEMY_CONN, "
               f"so Airflow falls back to sql_alchemy_conn in {cfg}.", file=sys.stderr)
 
@@ -611,14 +613,15 @@ def _stack_env(f, **given):
                                           for chunk in res.stdout.split(b"\0") if b"=" in chunk)
 
 
-def _load_stack_env():
+def _load_stack_env(quiet=False):
     """Source the stack env file into this process, if one is found.
 
     Makes `sledgehammer par -t Top` work in a bare shell: the CLI configures
     itself instead of requiring `source stack_env.sh` first. Values already in
     the environment win, so an explicit export always beats the file. A no-op
-    when the stack is already configured or no file exists. Exits while this
-    terminal has old secrets loaded.
+    when the stack is already configured or no file exists, or when it names
+    another database than venv.sh loaded, which quiet does not mention. Exits
+    while this terminal has old secrets loaded.
     """
     old = old_secrets()
     if old:
@@ -635,9 +638,10 @@ def _load_stack_env():
         if theirs.get(conn) not in (None, "", os.environ[conn]):
             from hammer.shell.sledgehammer_postgres import same_database  # Too slow to load for every command.
             if not same_database(theirs[conn], os.environ[conn]):
-                print(f"[sledgehammer] left out {f}, which names another Airflow database\n"
-                      f"  than the one that venv.sh loaded. To use that file, source it after venv.sh.",
-                      file=sys.stderr)
+                if not quiet:
+                    print(f"[sledgehammer] left out {f}, which names another Airflow database\n"
+                          f"  than the one that venv.sh loaded. To use that file, source it after venv.sh.",
+                          file=sys.stderr)
                 return None
         theirs[conn] = os.environ[conn]
     given = set(os.environ) - set(loaded)
@@ -1322,8 +1326,9 @@ def main() -> int:
         return _cmd_status(args[1:], list_only=(sub == "runs"))
 
     if sub in ("buildfile", "build", "mode"):
-        loaded = _load_stack_env()
-        if loaded:
+        quiet = args[:2] == ["mode", "set"] and not os.environ.get("SLEDGE_DRYRUN")  # It prints one line only.
+        loaded = _load_stack_env(quiet)
+        if loaded and not quiet:
             print(f"[sledgehammer] stack env from {loaded}")
         os.environ.setdefault("AIRFLOW_HOME", REPO)
         if sub == "mode":

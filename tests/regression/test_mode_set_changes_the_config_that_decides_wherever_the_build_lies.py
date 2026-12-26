@@ -109,7 +109,8 @@ def test_without_a_hammer_d_the_files_that_stages_wrote_are_no_configs(tmp_path,
     p.type("make buildfile")
     p.type(f"make {stage}")
     (p.obj / "hammer.d").unlink()
-    assert "the mode is now hammer; it was sledgehammer (set in tools.yml)" in p.type("mode set hammer")
+    p.type("mode set hammer")
+    assert "build_system: hammer " in p.tools.read_text()
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
@@ -122,7 +123,7 @@ def test_behind_a_second_mount_only_the_config_changes(tmp_path) -> None:
     if subprocess.run(["bash", "-c", there.format("true")], cwd=tmp_path, capture_output=True).returncode:
         pytest.skip("this user may not mount anything")
     before = files_in(p.obj)
-    assert f"it was sledgehammer (set in {p.tools})\n" in p.type(there.format("mode set hammer"), cwd=tmp_path)
+    p.type(there.format("mode set hammer"), cwd=tmp_path)
     assert files_in(p.obj) == before and "build_system: hammer " in p.tools.read_text()
 
 
@@ -155,14 +156,14 @@ def test_a_config_that_the_makefile_puts_in_the_build_folder_can_decide(here, mo
     assert "hammer" in made.read_text().split() and _modes(here)["base"] == "sledgehammer"
 
 
-def test_a_linked_config_changes_in_the_file_it_links_to(here, monkeypatch, capsys) -> None:
+def test_a_linked_config_changes_in_the_file_it_links_to(here, monkeypatch) -> None:
     shared = _config(here.parent / "shared" / "tools.yml")
     (here / "mine.yml").unlink()
     (here / "mine.yml").symlink_to(shared)
     made_build(here / "build" / "top", here / "base.yml", here / "mine.yml")
+    made_build(here / "build" / "second", here / "base.yml", shared)
     assert type_line(monkeypatch, "mode set hammer") == 0
     assert (here / "mine.yml").is_symlink() and "hammer" in shared.read_text().split()
-    assert f"every build that reads {shared} is in hammer mode now" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("broken", ["configs are gone", "config is not YAML"])

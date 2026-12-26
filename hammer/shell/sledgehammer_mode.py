@@ -4,8 +4,8 @@
   mode set sledgehammer    SledgeHammer: run it with sledgehammer syn, sledgehammer par, ...
   mode                     which one it is now
 
-Type it in the directory you build in. Finished stages are kept, and the next
-one runs in the new mode.
+Type it in the directory you build in. It deletes nothing, and the next stage
+runs in the new mode.
 
 It changes one line, vlsi.core.build_system, in the config that decides it:
 the last one your build reads that sets it. If the builds here take it from
@@ -16,7 +16,6 @@ import argparse
 import ast
 import contextlib
 import getpass
-import glob
 import json
 import os
 import re
@@ -26,19 +25,16 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, NoReturn, Op
 
 import yaml
 
-from hammer.config import dependency_record
 from hammer.shell import project_mode, sledgehammer_cli
 from hammer.shell.project_mode import KEY
 
 MODES = ("hammer", "sledgehammer")
-STAGES = ("syn", "par", "drc", "lvs")
 VARIABLE = re.compile(r"\$(\w+|\{[^}]*\})")
 SEARCH_DEPTH = 5
 SEARCH_LIMIT = 5000
 CONFIG_LIMIT = 1_000_000
 # The files with settings that Hammer brings along or writes itself, which are no config of a project.
 HAMMERS_OWN = re.compile(r"defaults(_types)?\.yml|(full|module)_config\.json|.*-(input|output|output-full)\.json")
-ATTEMPT = ".substep_resume.json"  # SledgeHammer writes it in the rundir when a syn or par starts.
 # At the end of a hammer.d, this makes it out of date for every Makefile, also one that names nothing it depends on.
 REMAKE = ("\n# The files named above are not where they were, so make has to make this one again.\n"
           "$(lastword $(MAKEFILE_LIST)): .hammer.d-is-outdated\n.hammer.d-is-outdated:\n")
@@ -48,7 +44,12 @@ class Build(NamedTuple):
     obj_dir: str
     configs: Tuple[str, ...]  # The ones that decide its mode: the project's, then any that decide it for one stage.
     moved_from: str  # The folder it was made in, when it was copied or moved from there.
-    outdated: bool  # Whether its hammer.d is for that other folder, or names a config that is gone.
+    gone: bool  # Whether its hammer.d names a config that is gone.
+
+    @property
+    def outdated(self) -> bool:
+        """Whether its hammer.d is for another folder, or names a config that is gone."""
+        return bool(self.moved_from) or self.gone
 
 
 class Unreadable(Exception):
@@ -98,8 +99,8 @@ def _mode_in(path: str) -> Optional[str]:
     """The mode this config sets, or None when it does not set one."""
     try:
         text = _text(path)
-    except OSError:
-        return None
+    except OSError as e:
+        raise Unreadable(f"cannot read {_shown(path)}: {e.strerror or e}") from e
     settings = _settings(path, text) if "build_system" in text else {}
     return project_mode.known_name(settings[KEY] or "none") if KEY in settings else None
 
@@ -169,7 +170,7 @@ def _write(path: str, data: bytes, keep_time: bool) -> None:
         f.write(data)
         f.truncate()
     if keep_time:
-        with contextlib.suppress(PermissionError):  # Only its owner may set a time; _finished says what that costs.
+        with contextlib.suppress(PermissionError):  # Only its owner may set a time; for others make starts again.
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
@@ -180,9 +181,9 @@ def _read(obj_dir: str) -> Optional[Build]:
     except (OSError, UnicodeDecodeError):
         return None
     deciders = [_decider(configs) for configs in lists]
-    configs = () if "" in deciders else tuple(dict.fromkeys(path for path in deciders if path))
-    outdated = bool(moved_from) or not all(os.path.isfile(path) for paths in lists for path in paths)
-    return Build(os.path.abspath(obj_dir), configs, moved_from, outdated) if lists else None
+    configs = tuple(dict.fromkeys(path for path in deciders if path)) if all(deciders) else ()
+    gone = not all(os.path.isfile(path) for paths in lists for path in paths)
+    return Build(os.path.abspath(obj_dir), configs, moved_from, gone) if lists else None
 
 
 def _is(kind: Callable[[], bool]) -> bool:
@@ -258,15 +259,19 @@ def _registered(here: str) -> List[str]:
 def _builds(folders: List[str]) -> List[Build]:
     """The builds in these folders that have a config which decides their mode. One that was copied or moved here
     counts only when there is no other, as it may be somebody's backup."""
-    builds, problems = [], []
+    builds, unset, problems = [], [], []
     for obj_dir in folders:
         try:
             build = _read(obj_dir)
-            if build and build.configs:
-                builds.append(build)
+            if build:
+                (builds if build.configs else unset).append(build)
         except Unreadable as e:
             problems.append(str(e))
-    if problems and not builds:
+    moved = all(build.moved_from for build in builds + unset)
+    for folder in [_shown(b.obj_dir) for b in unset if not b.gone and (moved or not b.moved_from)]:
+        problems.append(f"no config that {folder} reads sets {KEY}. Add it to one of them, or, if your Makefile names "
+                        f"others now, delete {folder}/hammer.d and type this again.")
+    if problems and not builds and not any(build.gone for build in unset):
         _exit(problems[0])
     for problem in problems:
         print(f"[sledgehammer] left out a build: {problem}")
@@ -335,7 +340,7 @@ def _stop_if_running(build: Build) -> None:
     """Exit while an Airflow run works in the build: the stages it has still to start would be in another mode."""
     if not os.path.exists(os.path.join(build.obj_dir, sledgehammer_cli._RUN_LOCK_NAME)):
         return
-    sledgehammer_cli._load_secrets()
+    sledgehammer_cli._load_secrets(quiet=True)
     kind, text = sledgehammer_cli._run_lock(build.obj_dir) \
         or ("unknown", f"could not check whether an Airflow run works in {build.obj_dir}")
     if kind in ("live", "busy"):
@@ -349,65 +354,6 @@ def _time(path: str) -> int:
         return os.stat(path).st_mtime_ns
     except OSError:
         return 0
-
-
-def _blocks_without_record(build: Build, done: Dict[str, List[str]]) -> List[str]:
-    """The first finished stage of each block that the block's own record does not hold, such as par-Core."""
-    found: Dict[str, str] = {}
-    for stage in STAGES:
-        for name in (os.path.basename(os.path.dirname(output)) for output in done[stage]):
-            block = name[len(stage) + 1:]
-            try:
-                kept = json.loads(_text(dependency_record(build.obj_dir, block))).get(f"{stage}.needsToRerun") is False
-            except (OSError, ValueError, AttributeError):
-                kept = False
-            if not kept:
-                found.setdefault(block, name)
-    return list(found.values())
-
-
-def _finished(build: Build, mode: str) -> List[str]:
-    """What the next run in this mode does with the build's finished stages."""
-    hammer_d = _text(os.path.join(build.obj_dir, "hammer.d"))
-    # Those in the folders that hammer.d names: syn-rundir, or in a hierarchical build syn-<module> for each module.
-    done = {stage: [path for path in sorted(glob.glob(os.path.join(glob.escape(build.obj_dir), f"{stage}-*",
-                                                                   f"{stage}-output-full.json")))
-                    if path[len(build.obj_dir):] in hammer_d] for stage in STAGES}
-    if not done["syn"]:
-        return []
-    modules = os.path.basename(os.path.dirname(done["syn"][0])) != "syn-rundir"
-    if modules and mode == "sledgehammer":
-        again = _blocks_without_record(build, done)
-        if again:
-            return [f"{', '.join(again)} and later stages run once more: SledgeHammer has no record of the last run"]
-    try:
-        records = dict.fromkeys((f"{s}.needsToRerun" for s in STAGES), False) if modules \
-            else json.loads(_text(dependency_record(build.obj_dir)))
-    except (OSError, ValueError):
-        records = {}
-    if mode == "sledgehammer":
-        again = [s for s in STAGES if done[s] and records.get(f"{s}.needsToRerun") is not False]
-        return [f"{again[0]} and later stages run once more: SledgeHammer has no record of the last {again[0]}"
-                if again else "finished stages are kept"]
-    listed = re.search(r"^HAMMER_DEPENDENCIES \?= (.*)$", hammer_d, re.M)
-    oldest = min(map(_time, done["syn"]))
-    newer = [path for path in (listed.group(1).split() if listed else []) if _time(path) > oldest]
-    if newer:
-        return [f"make runs syn and the stages after it again: {_shown(newer[0])} is newer than the last syn"]
-    # A stage that finished once and failed later still has its old output, which is all that make looks at. The other
-    # files in a par rundir can also be newer because someone opened the layout there.
-    failed = []
-    for stage in STAGES:
-        for output in done[stage]:
-            rundir = os.path.dirname(output)
-            name = os.path.basename(rundir).replace("-rundir", "")
-            known = stage == "syn" or _time(os.path.join(rundir, ATTEMPT)) > _time(output) if modules \
-                else records.get(f"{stage}.needsToRerun") is True
-            newest = max(_time(entry.path) for entry in os.scandir(rundir))
-            if known and newest > _time(output) + 1e9:
-                failed.append(name)
-    return [f"the last {name} may have failed, which make does not see: if it did, type make redo-{name}"
-            for name in failed] or ["finished stages are kept"]
 
 
 def _has_dag(build: Build) -> bool:
@@ -508,7 +454,6 @@ def _set(mode: str, where: Optional[str]) -> int:
                 with open(path, "a", encoding="utf-8") as f:
                     f.write(REMAKE)
     configs, builds = _pick(mode, where, builds)
-    was = next((now for now in map(_mode_in, configs) if now != mode), mode)
     edits = {path: _edited(path, mode) for path in configs if _mode_in(path) != mode}
     if os.environ.get("SLEDGE_DRYRUN"):
         for path in configs:
@@ -522,29 +467,7 @@ def _set(mode: str, where: Optional[str]) -> int:
             _write(path, data, keep_time=not moved)
         except OSError as e:
             _exit(f"cannot change {_shown(path)}: {e.strerror or e}.")
-
-    print("[sledgehammer] the mode is " + (f"now {mode}; it was {was}" if was != mode else f"already {mode}")
-          + f" (set in {' and '.join(map(_shown, configs))})")
-    for build in builds:
-        again = ", so make starts again from syn" if edits and mode == "hammer" else ""
-        for line in [f"copied or moved here from {build.moved_from}{again}"] if build.moved_from \
-                else _finished(build, mode):
-            print(f"[sledgehammer] {_shown(build.obj_dir)}: {line}")
-    for path in edits:
-        if os.path.isabs(_shown(path)):
-            print(f"[sledgehammer] every build that reads {path} is in {mode} mode now")
-    without = [_shown(build.obj_dir) for build in builds if not _has_dag(build)]
-    if mode == "hammer":
-        listed = "".join(_text(os.path.join(build.obj_dir, "hammer.d")) for build in builds)
-        module = re.search(r"/syn(-[^/\s]+)/syn-output-full\.json", listed)  # Its make targets name each module.
-        of = module.group(1).replace("-rundir", "") if module else ""
-        steps = f"make syn{of}, make par{of}, ..."
-    elif builds and not without:
-        steps = "sledgehammer syn, sledgehammer par, ..."
-    else:
-        which = f" for {' and '.join(without)}" if len(builds) > 1 else ""
-        steps = f"sledgehammer buildfile{which} (with the variables you give make, if any), then sledgehammer syn, ..."
-    print(f"[sledgehammer] next: {steps}")
+    print(f"{mode.capitalize()} mode set")
     return 0
 
 

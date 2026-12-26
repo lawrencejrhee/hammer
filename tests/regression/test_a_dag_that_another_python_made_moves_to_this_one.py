@@ -65,13 +65,14 @@ def test_sledgehammer_buildfile_makes_the_dag_again_on_its_own_python(tmp_path, 
     if has == "a Python that does not start":
         python.chmod(0o644)
     p, dag = made_by(python)
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
     said = p.type("sledgehammer buildfile")
     assert "registered sledgehammer_vlsi.build.top_" in said and "The Makefile here" not in said
     assert (f"NOTE: this build's DAG was made by the Hammer in {other} before.\n"
             f"  To go back to that one later, delete {p.obj}/hammer.d first.\n" in said) == (has == "another Hammer")
     assert MINE in dag.read_text()
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
+    made = dag.stat().st_mtime_ns
+    p.type("sledgehammer buildfile")
+    assert dag.stat().st_mtime_ns == made
 
 
 def _start_a_run(dag):
@@ -289,7 +290,6 @@ def test_a_makefile_that_starts_another_python_itself_is_named(tmp_path, made_by
 def test_a_dag_on_another_python_that_has_this_hammer_and_the_driver_stays_there(tmp_path, made_by) -> None:
     p, dag = made_by(_python(tmp_path / "env" / "bin" / "python3"))
     before = dag.read_text()
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
     p.type("sledgehammer buildfile")
     assert dag.read_text() == before
 

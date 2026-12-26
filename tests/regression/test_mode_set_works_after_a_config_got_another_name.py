@@ -21,7 +21,8 @@ def _renamed(tmp_path, mode, makefile) -> Project:
 @pytest.mark.parametrize("makefile", MAKEFILES)
 def test_make_goes_on_and_keeps_the_finished_stages(tmp_path, makefile) -> None:
     p = _renamed(tmp_path, "sledgehammer", MAKEFILES[makefile])
-    assert "(set in mine.yml)" in p.type("mode set hammer")
+    p.type("mode set hammer")
+    assert "build_system: hammer " in (p.root / "mine.yml").read_text()
     p.type("make par")
     assert "mine.yml" in (p.obj / "hammer.d").read_text() and len(p.runs()) == 2
 
@@ -38,7 +39,9 @@ def test_where_another_config_sets_it_too_buildfile_settles_which_one_counts(tmp
     (p.root / "unused.yml").write_text("vlsi.core.build_system: make\n")
     assert "Run buildfile first" in p.type("! mode set hammer")
     p.type("make buildfile")
-    assert "(set in mine.yml)" in p.type("mode set hammer")
+    p.type("mode set hammer")
+    assert "build_system: hammer " in (p.root / "mine.yml").read_text()
+    assert (p.root / "unused.yml").read_text() == "vlsi.core.build_system: make\n"
 
 
 @pytest.mark.parametrize("one_stage", [None, "syn.yml"])

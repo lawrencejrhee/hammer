@@ -65,6 +65,13 @@ def test_a_secrets_file_warns_only_when_it_lacks_the_conn(secrets, capsys) -> No
     assert str(secrets.cfg) in err
 
 
+def test_quiet_leaves_the_warning_out(secrets, capsys) -> None:
+    sledgehammer_cli._load_secrets(quiet=True)
+    secrets.decrypts_to("HAMMER_PG_PASSWORD=pw\n")
+    sledgehammer_cli._load_secrets(quiet=True)
+    assert tuple(capsys.readouterr()) == ("", "") and os.environ["HAMMER_PG_PASSWORD"] == "pw"
+
+
 def test_an_exported_conn_is_silent(secrets, monkeypatch, capsys) -> None:
     monkeypatch.setenv(_CONN, "postgresql://u@h/db")
     sledgehammer_cli._load_secrets()

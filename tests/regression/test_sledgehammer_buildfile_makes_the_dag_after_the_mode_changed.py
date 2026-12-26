@@ -16,11 +16,10 @@ def test_a_build_made_in_hammer_mode_gets_its_dag(tmp_path) -> None:
     p.type("make buildfile")
     p.type("make syn-to-par")
     settle(p.obj)
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
+    p.type("mode set sledgehammer")
     assert p.dags() == []
     assert "registered sledgehammer_vlsi.build.top_" in p.type("sledgehammer buildfile")
     assert p.dags() == [p.obj / "hammer_dag.py"]
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
     p.type("make par")
     assert p.runs() == ["run_synthesis plain", "run_par sledge"]
 
@@ -30,7 +29,7 @@ def test_a_build_outside_the_project_gets_its_dag_too(tmp_path) -> None:
     outside = tmp_path / "scratch" / "top"
     p.type(f"make buildfile OBJ_DIR={outside}")
     settle(outside)
-    assert "next: sledgehammer buildfile" in p.type(f"mode set sledgehammer {outside}")
+    p.type(f"mode set sledgehammer {outside}")
     p.type(f"sledgehammer buildfile OBJ_DIR={outside}")
     assert p.dags() == [outside / "hammer_dag.py"]
 
@@ -97,24 +96,24 @@ def test_a_dag_that_goes_to_a_folder_airflow_does_not_read_is_made_once(tmp_path
     assert "vlsi.core.airflow_dags_folder, if set" in out and "makes its files again" not in out
 
 
-def test_a_second_build_gets_its_dag_and_until_then_is_the_one_to_make(tmp_path) -> None:
+def test_a_second_build_gets_its_dag(tmp_path) -> None:
     p = Project(tmp_path / "vlsi", "sledgehammer")
     p.type("make buildfile OBJ_DIR=$PWD/build/small")
     p.type("mode set hammer")
     p.type("make buildfile OBJ_DIR=$PWD/build/big")
     settle(p.root / "build")
-    assert "next: sledgehammer buildfile for build/big (with" in p.type("mode set sledgehammer")
+    p.type("mode set sledgehammer")
     p.type("sledgehammer buildfile OBJ_DIR=$PWD/build/big")
     assert [dag.parent.name for dag in p.dags()] == ["big", "small"]
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
 
 
 def test_the_dag_of_another_user_is_not_yours(tmp_path) -> None:
     p = Project(tmp_path / "vlsi", "sledgehammer")
     p.type("make buildfile")
+    settle(p.obj)
     for link in (p.airflow / "dags").iterdir():
         link.rename(link.with_name("sledgehammer_top_somebody_else.py"))
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
+    assert "registered sledgehammer_vlsi.build.top_" in p.type("sledgehammer buildfile")
 
 
 def test_when_make_fails_the_build_still_has_the_file_it_had(tmp_path) -> None:
@@ -146,7 +145,7 @@ def test_setting_it_there_and_back_needs_no_new_dag(tmp_path) -> None:
     p.type("make buildfile")
     age(p.obj / "hammer.d", 60)
     p.type("mode set hammer")
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
+    p.type("mode set sledgehammer")
     dag, listed = p.obj / "hammer_dag.py", p.obj / "hammer.d"
     before = dag.stat().st_mtime_ns, listed.stat().st_mtime_ns
     p.type("sledgehammer buildfile")
@@ -164,7 +163,7 @@ def test_a_dag_older_than_the_last_buildfile_is_made_again(tmp_path) -> None:
     p.type(f"make buildfile {more}")
     assert "extra.yml" not in (p.obj / "hammer_dag.py").read_text()
     age(p.root, 600)
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
+    p.type("mode set sledgehammer")
     p.type(f"sledgehammer buildfile {more}")
     assert "extra.yml" in (p.obj / "hammer_dag.py").read_text()
 
@@ -193,11 +192,9 @@ def test_a_dag_that_is_named_after_the_last_folder_only_is_made_again(tmp_path) 
     os.utime(p.tools, ns=(st.st_atime_ns, st.st_mtime_ns))
     settle(p.obj)
     assert os.listdir(p.airflow / "dags") == [f"{short}.py"]
-    assert "next: sledgehammer buildfile" in p.type("mode set sledgehammer")
     assert f"registered {full}" in p.type("sledgehammer buildfile")
     assert os.listdir(p.airflow / "dags") == [f"{full}.py"]
     before = files_in(p.obj)
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
     p.type("sledgehammer buildfile")
     assert files_in(p.obj) == before
 
@@ -210,7 +207,6 @@ def test_a_config_can_name_the_dag_after_the_last_folder_only(tmp_path) -> None:
     p.type("make buildfile")
     settle(p.obj)
     before = files_in(p.obj)
-    assert "next: sledgehammer syn" in p.type("mode set sledgehammer")
     p.type("sledgehammer buildfile")
     assert files_in(p.obj) == before and os.listdir(p.airflow / "dags") == [f"{short}.py"]
 
