@@ -1964,6 +1964,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         return True
 
     def write_spefs(self) -> bool:
+        # The blocks have parasitics of their own in their ILMs, which Tempus reads after these.
+        hierarchical = self.hierarchical_mode.is_nonleaf_hierarchical()
+        if hierarchical:
+            self.verbose_append("unflatten_ilm")
         if self.use_python:
             self.py_append("db().extract_rc_coupled = True")
             self.py_append("extract_rc()")
@@ -1994,6 +1998,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 self.py_append(f"write_parasitics(spef_file={spef_path!r})")
             else:
                 self.verbose_append(f"write_parasitics -spef_file {spef_path}")
+        if hierarchical:
+            self.verbose_append("flatten_ilm")
         return True
 
     def write_sdcs(self) -> bool:
@@ -2092,9 +2098,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         # Write SPEF
         self.write_spefs()
 
-        # The top level of a hierarchical design is timed with the constraints of its ILMs.
-        if not self.hierarchical_mode.is_nonleaf_hierarchical():
-            self.write_sdcs()
+        # Write SDC
+        self.write_sdcs()
 
         # Make sure that generated-scripts exists.
         os.makedirs(self.generated_scripts_dir, exist_ok=True)

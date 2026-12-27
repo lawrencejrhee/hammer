@@ -60,11 +60,6 @@ def test_innovus_writes_the_constraints_of_every_view(tmp_path, monkeypatch, set
     assert all(f"create_analysis_view -name {view} " in mmmc for view in views)
 
 
-def test_innovus_writes_no_constraints_for_the_top_of_a_hierarchical_design(tmp_path, monkeypatch) -> None:
-    tool = _par_tool(tmp_path, monkeypatch, **{"vlsi.inputs.hierarchical.mode": "top"})
-    assert _written(tool) == []
-
-
 def test_innovus_names_the_constraints_only_when_it_wrote_them(tmp_path, monkeypatch) -> None:
     tool = _par_tool(tmp_path, monkeypatch)
     monkeypatch.setattr(type(tool).__mro__[1], "export_config_outputs", lambda self: {})
@@ -137,13 +132,6 @@ def test_every_view_keeps_the_constraint_mode_that_hooks_name(tmp_path, monkeypa
     script = _tempus_script(tmp_path, **{"timing.inputs.post_par_sdcs": _constraints_after_layout(tmp_path)})
     assert "create_constraint_mode" not in script
     assert not [line for line in script.splitlines() if "update_analysis_view" in line and "-constraint_mode" in line]
-
-
-def test_tempus_keeps_the_common_constraints_for_the_top_of_a_hierarchical_design(tmp_path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    script = _tempus_script(tmp_path, **{"timing.inputs.post_par_sdcs": _constraints_after_layout(tmp_path),
-                                         "vlsi.inputs.hierarchical.mode": "top"})
-    assert "update_analysis_view" not in script
 
 
 def test_tempus_keeps_the_common_constraints_without_such_files(tmp_path) -> None:

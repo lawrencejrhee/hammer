@@ -73,6 +73,9 @@ class Genus(HammerSynthesisTool, CadenceTool):
         outputs["synthesis.outputs.seq_cells"] = self.output_seq_cells
         outputs["synthesis.outputs.all_regs"] = self.output_all_regs
         outputs["synthesis.outputs.sdf_file"] = self.output_sdf_path
+        if self.hierarchical_mode.is_nonleaf_hierarchical():
+            # Unlike the output files, this netlist holds the interface logic of the blocks.
+            outputs["synthesis.outputs.netlist_with_ilms"] = self.mapped_v_path
         return outputs
 
     def tool_config_prefix(self) -> str:

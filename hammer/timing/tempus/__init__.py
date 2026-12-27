@@ -9,7 +9,7 @@ import errno
 import re
 
 from hammer.vlsi import HammerTool, HammerTimingTool, HammerToolStep, HammerToolHookAction, \
-       MMMCCornerType
+       ILMStruct, MMMCCornerType
 from hammer.logging import HammerVLSILogging
 import hammer.tech as hammer_tech
 from hammer.common.cadence import CadenceTool
@@ -112,22 +112,29 @@ class Tempus(HammerTimingTool, CadenceTool):
         self.write_contents_to_path(self.generate_mmmc_script(), mmmc_path)
         verbose_append("read_mmmc {mmmc_path}".format(mmmc_path=mmmc_path))
 
+        sdc_files = f"[get_db constraint_mode:{self.constraint_mode} .sdc_files]"
+
         # The clock tree that place and route built replaces the ideal clocks of the constraints.
-        if self.post_par_sdcs and not self.hierarchical_mode.is_nonleaf_hierarchical():
+        if self.post_par_sdcs:
             clocks = self.write_clock_tree_sdc("propagated_clock", self.post_par_sdcs[0], "clock_tree.sdc")
-            sdc_files = f"[concat [get_db constraint_mode:{self.constraint_mode} .sdc_files] {clocks}]"
-            verbose_append(f"update_constraint_mode -name {self.constraint_mode} -sdc_files {sdc_files}")
+            verbose_append(f"update_constraint_mode -name {self.constraint_mode} "
+                           f"-sdc_files [concat {sdc_files} {clocks}]")
             for view, sdc in zip(self.get_analysis_views(), self.post_par_sdcs):
                 latencies = self.write_clock_tree_sdc("clock_latency", sdc, f"{view}.clock_latency.sdc")
                 verbose_append(f"update_analysis_view -name {view} -latency_file {latencies}")
+
+        # After synthesis the netlist itself holds the interface logic of the blocks.
+        ilms = []  # type: List[ILMStruct]
+        if self.hierarchical_mode.is_nonleaf_hierarchical() and self.spefs is not None:
+            ilms = self.get_input_ilms(full_tree=True)
+        if ilms:
+            verbose_append(f"update_constraint_mode -name {self.constraint_mode} -ilm_sdc_files {sdc_files}")
 
         # Read physical LEFs (optional in Tempus)
         lef_files = self.technology.read_libs([
             hammer_tech.filters.lef_filter
         ], hammer_tech.HammerTechnologyUtils.to_plain_item)
-        if self.hierarchical_mode.is_nonleaf_hierarchical():
-            ilm_lefs = list(map(lambda ilm: ilm.lef, self.get_input_ilms(full_tree=True)))
-            lef_files.extend(ilm_lefs)
+        lef_files.extend(ilm.lef for ilm in ilms)
         verbose_append("read_physical -lef {{ {files} }}".format(
             files=" ".join(lef_files)
         ))
@@ -144,17 +151,19 @@ class Tempus(HammerTimingTool, CadenceTool):
             top=self.top_module
         ))
 
-        if self.hierarchical_mode.is_nonleaf_hierarchical():
-            # Read ILMs.
-            for ilm in self.get_input_ilms(full_tree=True):
-                # Assumes that the ILM was created by Innovus (or at least the file/folder structure).
-                # TODO: support non-Innovus hierarchical (read netlists, etc.)
-                verbose_append("set_ilm -cell {module} -in_dir {dir}".format(dir=ilm.dir, module=ilm.module))
+        # Read ILMs.
+        for ilm in ilms:
+            # Assumes that the ILM was created by Innovus (or at least the file/folder structure).
+            # TODO: support non-Innovus hierarchical (read netlists, etc.)
+            verbose_append("set_ilm -cell {module} -in_dir {dir}".format(dir=ilm.dir, module=ilm.module))
 
         # Read power intent
+        power_spec = []  # type: List[str]
         if self.get_setting("vlsi.inputs.power_spec_mode") != "empty":
             # Setup power settings from cpf/upf
-            for l in self.generate_power_spec_commands():
+            power_spec = self.generate_power_spec_commands()
+        if not ilms:
+            for l in power_spec:
                 verbose_append(l)
 
         verbose_append("init_design")
@@ -190,9 +199,12 @@ class Tempus(HammerTimingTool, CadenceTool):
         if self.sdf_file is not None:
             verbose_append("read_sdf " + os.path.join(os.getcwd(), self.sdf_file))
 
-        if self.hierarchical_mode.is_nonleaf_hierarchical() and len(self.get_input_ilms(full_tree=True)):
+        if ilms:
             verbose_append("read_ilm")
             verbose_append("flatten_ilm")
+            # Tempus takes the power intent of a design with ILMs only when they are expanded.
+            for l in power_spec:
+                verbose_append(l)
 
         # Set some default analysis settings for max accuracy
         # Clock path pessimism removal
