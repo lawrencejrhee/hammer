@@ -132,6 +132,7 @@ class SKY130Tech(HammerTechnology):
                 "sky130_fd_sc_hd__tap_1",
                 "sky130_fd_sc_hd__tap_2",
                 "sky130_fd_sc_hd__tapvgnd_1",
+                "sky130_fd_sc_hd__tapvgnd2_1",
                 "sky130_fd_sc_hd__tapvpwrvgnd_1",
                 "sky130_fd_sc_hd__diode_2",
             ]
@@ -441,9 +442,7 @@ class SKY130Tech(HammerTechnology):
         # add skywater io cells to corners
         io_library_base_path = os.path.join(SKY130A, "libs.ref", "sky130_fd_io") # TODO(jimfang) see commentary near SKY130_IO variable definition
         if os.path.exists(io_library_base_path):
-            # sorted: several IO libs can define the same cell for one corner, and the
-            # tools bind whichever comes first, so the order must not depend on the filesystem
-            lib_corner_files[io_library_base_path] = sorted(os.listdir(
+            lib_corner_files[io_library_base_path] = self._one_io_lib_per_corner(os.listdir(
                 os.path.join(io_library_base_path, "lib")
             ))
 
@@ -482,7 +481,7 @@ class SKY130Tech(HammerTechnology):
                     continue  # ignore duplicate corner.lib/corner_ccsnoise.lib files
 
                 tmp = cornerfilename.replace(".lib", "").strip("_nldm")
-                if tmp + "_ccsnoise.lib" in lib_corner_files:
+                if tmp + "_ccsnoise.lib" in cornerfiles:
                     cornerfilename = (
                         tmp + "_ccsnoise.lib"
                     )  # use ccsnoise version of lib file
@@ -627,7 +626,7 @@ class SKY130Tech(HammerTechnology):
                     for extra_gds_file in io_gds_files:
                         lib_entry = Library(
                             nldm_liberty_file=os.path.join(
-                                io_library_base_path, "lib", cornerfilename # TODO(jimfang) this as far as i can tell imports all avail lib files under sky130_fd_io... is this going to cause conflicts?
+                                io_library_base_path, "lib", cornerfilename
                             ),
                             verilog_sim=os.path.join(
                                 io_library_base_path,
@@ -725,6 +724,28 @@ class SKY130Tech(HammerTechnology):
         self.setup_hvl_ls_lef()
         self.logger.info('Loaded Sky130 Tech')
 
+
+    @staticmethod
+    def _one_io_lib_per_corner(lib_files: List[str]) -> List[str]:
+        """Keep one lib for each IO cell, core voltage and temperature: the tools use the first one that they read.
+
+        The best lib has the usual process for its core voltage, then internal power, then the IO supplies that are
+        nearest to 5.5 V for ff, 3.3 V for tt and 3.0 V for ss.
+        """
+        best = {}
+        others = []
+        for lib_file in lib_files:
+            match = re.fullmatch(r"(.+)_(ff|ss|tt)_(n?\d+C)_(\d+v\d+)((?:_\d+v\d+)*)(_nointpwr)?\.lib", lib_file)
+            if match is None:
+                others.append(lib_file)
+                continue
+            cell, process, temp, core_volts, io_volts, nointpwr = match.groups()
+            vdd, *supplies = [float(volts.replace("v", ".")) for volts in (core_volts + io_volts).split("_")]
+            usual_process, usual_supply = ("ff", 5.5) if vdd > 1.8 else ("ss", 3.0) if vdd < 1.8 else ("tt", 3.3)
+            rank = (process != usual_process, nointpwr is not None,
+                    sum(abs(supply - usual_supply) for supply in supplies), lib_file)
+            best[cell, temp, core_volts] = min(rank, best.get((cell, temp, core_volts), rank))
+        return sorted(others + [rank[-1] for rank in best.values()])
 
     def setup_cdl(self) -> None:
         """Copy and hack the cdl, replacing pfet_01v8_hvt/nfet_01v8 with
