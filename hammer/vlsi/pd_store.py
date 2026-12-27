@@ -2921,6 +2921,20 @@ def _extract_like_tar_filter(tar: tarfile.TarFile, dest: Path) -> None:
         os.chmod(dirpath, member.mode)
 
 
+def file_in_tar(data: bytes, name: str) -> Optional[bytes]:
+    """The content of the file name in the folder that tar_directory packed, or None without one."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for member in tar:
+            path = member.name.partition("/")[2]
+            if path == name:
+                content = tar.extractfile(member)
+                return content.read() if content is not None else None
+            if path > name:
+                # tar_directory adds the files in the order of their names.
+                break
+    return None
+
+
 def untar_to_directory(data: bytes, dest: Path, as_name: Optional[str] = None) -> Optional[str]:
     """Extract a gzip tar into ``dest``. ``dest`` is created if it doesn't exist.
 

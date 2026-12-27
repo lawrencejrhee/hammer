@@ -33,7 +33,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from hammer.vlsi import fingerprints
+from hammer.vlsi import fingerprints, last_run
 
 BUNDLE_VERSION = 1
 STATE_FILE = ".sledgehammer-pull.json"
@@ -461,6 +461,9 @@ def build_bundle(design: str, work_dir: str, obj_dir: str, env_configs: Iterable
     scripts = [(path, fingerprints.script_language(path, deck=True)) for path in (*files.values(), *external)]
     for found in lookup.behind([(path, "rtl") for path in rtl] + scripts, dirs):
         add_path(found.path)
+    # A cached result counts only where the files that its run read are the same.
+    for path in last_run.files_read(obj_dir, work_dir):
+        add_file(path)
 
     total = sum(os.path.getsize(p) for p in files.values())
     if total > MAX_BUNDLE_BYTES:

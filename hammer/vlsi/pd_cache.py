@@ -675,6 +675,7 @@ def cache_or_run(
     force_local: bool = False,
     store: bool = True,
     accept: Optional[Callable[[], bool]] = None,
+    refuse: Optional[Callable[[bytes], Optional[str]]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Cache wrapper around a stage's run function.
@@ -695,6 +696,8 @@ def cache_or_run(
             run without storing under the full-stage key.
         accept: Called after a successful run, before storing; False (for
             example a fatal error scan) keeps the run out of the cache.
+        refuse: Called with the archive that the cache has, before anything is
+            restored; a reason instead of None makes it a miss.
 
     Returns:
         (success, output) tuple, identical in shape to run_fn's return value.
@@ -746,6 +749,10 @@ def cache_or_run(
             # of the saved time below).
             _restore_t0 = time.monotonic()
             blob = pd_store.load_stage_blob(key)
+            reason = refuse(blob[1]) if blob is not None and refuse is not None else None
+            if reason is not None:
+                _info(f"PD cache: {reason}; not using the stored {stage_tag} result.")
+                blob = None
         except Exception as e:
             # Run it as a miss, so the result is stored, or kept for a later skip to store, once the cache is back.
             _warn(f"PD cache: lookup failed ({_brief(e)}); running {stage_tag} normally.")
@@ -993,6 +1000,7 @@ def try_restore_from_cache(
     stage_tag: str,
     rundir: str,
     output_filename: str,
+    refuse: Optional[Callable[[bytes], Optional[str]]] = None,
 ) -> bool:
     """
     Lighter sibling of cache_or_run, used in the "stage_change_check says skip"
@@ -1008,6 +1016,7 @@ def try_restore_from_cache(
     This function attempts to restore from cache instead. Returns True if it
     restored a tarball, False if it didn't (cache disabled, no matching blob,
     or restore failed). On True the caller can proceed as if the stage ran.
+    refuse works as in cache_or_run.
     """
     log = getattr(driver, "log", None)
 
@@ -1076,6 +1085,10 @@ def try_restore_from_cache(
         # time from before the fetch so the Postgres/network transfer counts
         _restore_t0 = time.monotonic()
         blob = pd_store.load_stage_blob(key)
+        reason = refuse(blob[1]) if blob is not None and refuse is not None else None
+        if reason is not None:
+            _warn(f"PD cache (skip-path): {reason}; not using the stored {stage_tag} result.")
+            return False
     except Exception as e:
         _warn(f"PD cache (skip-path): lookup failed ({_brief(e)}); not restoring.")
         return False

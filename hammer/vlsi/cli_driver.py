@@ -758,6 +758,7 @@ class CLIDriver:
             # can treat RTL changes as dependency changes.
             rtl_include_walk: List[str] = []
             rtl_missing = False
+            rtl_edited: Callable[[], bool] = lambda: False
             try:
                 if not legacy and driver.database.has_setting("synthesis.inputs.input_files"):
                     rtl_inputs = list(driver.database.get_setting("synthesis.inputs.input_files", nullvalue=[]))
@@ -772,8 +773,12 @@ class CLIDriver:
                     if driver.database.has_setting("synthesis.inputs.top_module"):
                         top_module = driver.database.get_setting(
                             "synthesis.inputs.top_module", nullvalue=None)
-                    overall_sha256, fallback = rtl_check.digest_or_bytes(
-                        rtl_inputs, include_dirs=include_dirs, defines=defines, top_module=top_module)
+
+                    def rtl_digest() -> Tuple[str, Optional[str]]:
+                        return rtl_check.digest_or_bytes(rtl_inputs, include_dirs=include_dirs, defines=defines,
+                                                         top_module=top_module)
+                    overall_sha256, fallback = rtl_digest()
+                    rtl_edited = lambda: rtl_digest()[0] != overall_sha256
                     if fallback:
                         rtl_include_walk = include_dirs
                         driver.log.warning(
@@ -825,6 +830,14 @@ class CLIDriver:
                 # Any stage may read a rule deck, but only the fingerprints of drc and lvs hold it.
                 decks = fingerprints.deck_lines(driver.tech, driver.database.get_config(), "synthesis", memo=memo)
                 fingerprinted = [path for path, line in memo.items() if line not in decks[fingerprints.NARROWED_SCOPE]]
+
+                def edited() -> Optional[str]:
+                    """What was edited since its fingerprint was made, in words."""
+                    changed = fingerprints.edited_since({path: memo[path] for path in fingerprinted},
+                                                        fingerprints.path_roots(driver))
+                    if changed is None and fingerprint_stage == "synthesis" and rtl_edited():
+                        changed = "The RTL"
+                    return changed and f"{changed} was edited while {fingerprint_stage} ran"
 
             if legacy and (action_type == "synthesis" or action_type == "syn"):
                 # Upstream Hammer's syn: whoever invoked the action decided it should run.
@@ -893,7 +906,7 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.syn_tool is not None, "load_synthesis_tool was unsuccessful"
-                    last_run = LastRun(driver, "syn", driver.syn_tool.run_dir, record, fingerprinted)
+                    last_run = LastRun(driver, "syn", driver.syn_tool.run_dir, record, fingerprinted, edited)
                     if not self._explicit_start_given:
                         last_run.start_over_if_changed("synthesis")
                     if self.force_rerun:
@@ -1074,7 +1087,7 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.par_tool is not None, "load_par_tool was unsuccessful"
-                    last_run = LastRun(driver, "par", driver.par_tool.run_dir, record, fingerprinted)
+                    last_run = LastRun(driver, "par", driver.par_tool.run_dir, record, fingerprinted, edited)
                     if not self._explicit_start_given:
                         last_run.start_over_if_changed("par")
                     if self.force_rerun:
@@ -2126,12 +2139,14 @@ class CLIDriver:
         """
         from hammer.vlsi.pd_cache import try_restore_from_cache
         output_name = f"{prefix}-output.json"
-        reason = LastRun(driver, prefix, run_dir, dependency_record(driver.obj_dir, self._block)).reason_to_run()
+        last_run = LastRun(driver, prefix, run_dir, dependency_record(driver.obj_dir, self._block))
+        reason = last_run.reason_to_run()
         if reason is not None:
             driver.log.warning(f"{reason}; running {prefix}.")
             return None
         if restore:
-            try_restore_from_cache(driver, stage_tag, rundir=run_dir, output_filename=output_name)
+            try_restore_from_cache(driver, stage_tag, rundir=run_dir, output_filename=output_name,
+                                   refuse=last_run.other_files)
         output_path = os.path.join(run_dir, output_name)
         if not os.path.exists(output_path):
             copy = " and the PD cache has no copy" if restore else ""

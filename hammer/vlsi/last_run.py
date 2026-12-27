@@ -5,6 +5,7 @@ goes on.
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
 import json
@@ -21,6 +22,9 @@ _NETLIST_SUFFIXES = (".sp", ".spi", ".spice", ".cdl", ".cir", ".ckt")
 _FOLLOWED_SUFFIXES = _SCRIPT_SUFFIXES + _NETLIST_SUFFIXES + fingerprints.RTL_INCLUDE_SUFFIXES
 _SCRIPT_LIMIT = 4 * 1024 * 1024
 _OTHER_LIMIT = 64 * 1024 * 1024
+
+# In the archive of a result that the cache keeps: what the scripts that made it read.
+_STORED_LIST = ".pd_cache_files.json"
 
 # Stands in a note for the working folder when that does not hold the build folder.
 _WORK_DIR = "<WORK_DIR>"
@@ -257,19 +261,35 @@ class _FilesNamed:
         return line
 
 
+def files_read(obj_dir: str, work_dir: str) -> List[str]:
+    """The files that the last run of each stage in a build folder read and that only its scripts name."""
+    found: Set[str] = set()
+    for path in glob.glob(os.path.join(glob.escape(obj_dir), ".*-last-run.json")):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+            with open(path) as f:
+                data = json.load(f)
+            run = data["runs"][data["last"]]
+            found.update(_place(name, os.path.realpath(obj_dir), work_dir) for name in run["read"]
+                         if name not in run["made"])
+    return sorted(filter(os.path.isfile, found))
+
+
 class LastRun:
     """
     The note of one stage, and the watch over its coming run that writes the note anew. The files in fingerprinted
-    are not noted, as the stage's settings hold their fingerprints.
+    are not noted, as the stage's settings hold their fingerprints. edited tells in words which of them, or of the RTL,
+    is no longer as it was then.
     """
 
-    def __init__(self, driver: Any, prefix: str, run_dir: str, record: str, fingerprinted: Iterable[str] = ()) -> None:
+    def __init__(self, driver: Any, prefix: str, run_dir: str, record: str, fingerprinted: Iterable[str] = (),
+                 edited: Callable[[], Optional[str]] = lambda: None) -> None:
         self.goes_on = False
         self._driver = driver
         self._prefix = prefix
         self._run_dir = os.path.abspath(run_dir)
         self._real_run_dir = os.path.realpath(run_dir)
         self._record = record
+        self._edited = edited
         self._fingerprinted = {os.path.abspath(p) for p in fingerprinted}
         self._obj_dir = os.path.realpath(driver.obj_dir)
         self._work_dir = os.getcwd()
@@ -283,7 +303,6 @@ class LastRun:
         self._last_folder, notes, self._forced = self._load()
         self._last_note: Dict[str, Any] = notes.get(self._last_folder, {})
         self._note: Dict[str, Any] = notes.get(self._folder, {})
-        self._outdated = any(note.get("outdated") for note in (self._note, self._last_note))
         self._key: Optional[str] = None
         self._failure: Optional[str] = None
         self._start = 0
@@ -293,6 +312,7 @@ class LastRun:
         self._read: Optional[Dict[str, str]] = None
         self._perhaps_read: Dict[str, str] = {}
         self._read_earlier: Dict[str, str] = {}
+        self._read_for_cache: Dict[str, str] = {}
         self._earlier_results: Dict[str, Any] = self._note.get("results", {})
         self._wants_new_results = False
         self._writes: Set[str] = set()
@@ -328,14 +348,13 @@ class LastRun:
         notes = {folder: note for folder, note in self._load()[1].items() if os.path.isdir(self._find(folder))}
         if finished:
             self._forced = [key for key in self._forced if key != self._key]
-        read, earlier = self._read or {}, self._read_earlier
+        read, earlier = self._read_for_cache if self._read is None else self._read, self._read_earlier
         if finished:
             read = {**earlier, **read}
         else:
             read = {**read, **earlier}
-        notes[self._folder] = {"finished": finished, "ended": self._ended, "outdated": self._outdated and not finished,
-                               "read": read, "results": self._earlier_results if results is None else results,
-                               "made": sorted(self._made)}
+        notes[self._folder] = {"finished": finished, "ended": self._ended, "read": read, "made": sorted(self._made),
+                               "results": self._earlier_results if results is None else results}
         self._write(self._path, {"last": self._folder, "runs": notes, "forced": self._forced})
 
     def _name(self, path: str) -> str:
@@ -373,7 +392,7 @@ class LastRun:
         value = fingerprints.tokenize_value(self._environ.get(name[1:]), self._all_roots)
         return "" if value is None else hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
 
-    def _change(self, note: Dict[str, Any]) -> Optional[str]:
+    def _change(self, note: Dict[str, Any], run: str = "last") -> Optional[str]:
         """
         The first file that is not as the run of note found it, in words, or None. A file that is new or gone may be
         the work of the run itself if that was killed, and one that a run may have made may be gone at any time.
@@ -383,7 +402,7 @@ class LastRun:
             now = self._now(name)
             if now != digest and ((now and digest) or (note["ended"] and (now or name not in note["made"]))):
                 what = "has changed" if now and digest else "is new" if now else "is gone"
-                return f"{name if _NOTED_VALUE.fullmatch(name) else path} {what} since the last {self._prefix} run"
+                return f"{name if _NOTED_VALUE.fullmatch(name) else path} {what} since the {run} {self._prefix} run"
         return None
 
     def reason_to_run(self) -> Optional[str]:
@@ -404,18 +423,14 @@ class LastRun:
         return None
 
     def start_over_if_changed(self, stage_tag: str) -> None:
-        """When a file that a run read has changed, its checkpoints do not count, nor does a cached result until a run
-        has finished."""
+        """When a file that the last run in this folder read has changed, none of its checkpoints counts any more."""
         from hammer.vlsi import substep_resume
         self._wants_new_results = True
-        here = self._change(self._note)
-        if here is None and self._change(self._last_note) is None:
-            return
-        self._outdated = True
-        if here is None:
+        change = self._change(self._note)
+        if change is None:
             return
         if not self._note["finished"] and substep_resume.is_enabled(self._driver):
-            self._driver.log.warning(f"{here}, so {self._prefix} starts from its first step. To go on from a later "
+            self._driver.log.warning(f"{change}, so {self._prefix} starts from its first step. To go on from a later "
                                      "step all the same, use --from_step.")
         substep_resume.clear_checkpoint_db(self._driver, stage_tag, rundir=self._run_dir)
         substep_resume.clean_checkpoints(self._run_dir)
@@ -524,8 +539,9 @@ class LastRun:
 
     def _after_command(self) -> None:
         """
-        Forget what the program itself wrote or deleted. An input that changed meanwhile keeps its old content in the
-        note, as the program may have read that, so that the next call runs the stage again.
+        Forget what the program itself wrote or deleted. Of an input that changed meanwhile nobody knows what the
+        program read, so the note has no content for it that a later one could equal, and the next call runs the stage
+        again.
         """
         read = self._read = self._read or {}
         for name, digest in self._perhaps_read.items():
@@ -538,6 +554,7 @@ class LastRun:
             now = self._now(name)
             if now != digest:
                 self._made.add(name)
+                read[name] = "edited"
                 if not (now and digest) or os.path.realpath(path).startswith(self._real_run_dir + os.sep):
                     del read[name]
         self._save(finished=False)
@@ -552,6 +569,8 @@ class LastRun:
 
         def run() -> Tuple[bool, Dict[str, Any]]:
             success, output = run_fn()
+            with contextlib.suppress(OSError):
+                os.chdir(self._work_dir)
             old = self._old_results(output) if success else []
             self._unwritten = [path for path in old if os.path.realpath(path) in self._writes]
             if old:
@@ -561,9 +580,55 @@ class LastRun:
                 # In an empty run folder the tool's plugin would miss this file.
                 self._driver.log.error(f"{self._unwritten[0]} is still that of an earlier run.")
                 return False, output
+            if success and self._failure is None:
+                self._failure = self._input_edited()
             return success, output
-        return pd_cache.cache_or_run(driver, stage_tag, run_fn=run, accept=lambda: accept() and self._failure is None,
-                                     force_local=force_local or self._outdated or self._key in self._forced, **options)
+
+        def store() -> bool:
+            if not accept() or self._failure is not None:
+                return False
+            read = {name: digest for name, digest in {**self._read_earlier, **(self._read or {})}.items()
+                    if not self._in_run_folder(name) or _digest(self._find(name)) == digest}
+            with open(os.path.join(self._run_dir, _STORED_LIST), "w") as f:
+                json.dump(self._renamed({"read": read, "made": sorted(self._made)}), f)
+            return True
+        return pd_cache.cache_or_run(driver, stage_tag, run_fn=run, accept=store, refuse=self.other_files,
+                                     force_local=force_local or self._key in self._forced, **options)
+
+    def _input_edited(self) -> Optional[str]:
+        """In words, an input that was edited during the run, so that nobody knows which text the program read."""
+        try:
+            return self._edited()
+        except Exception as e:
+            return f"Cannot read the inputs of {self._prefix} again ({e})"
+
+    def _renamed(self, files: Dict[str, Any], back: bool = False) -> Dict[str, Any]:
+        """files with the names that the cache keeps, which fit wherever a project and its build folder lie, or back."""
+        names = [(self._name(root), token + "/") for root, token in self._all_roots]
+        pairs = [(there, here) for here, there in names] if back else names
+
+        def other(name: str) -> str:
+            return next((new + name[len(old):] for old, new in pairs if name.startswith(old)), name)
+        return {"read": {other(name): digest for name, digest in files["read"].items()},
+                "made": [other(name) for name in files["made"]]}
+
+    def _in_run_folder(self, name: str) -> bool:
+        return os.path.realpath(self._find(name)).startswith(self._real_run_dir + os.sep)
+
+    def other_files(self, archive: bytes) -> Optional[str]:
+        """Why the result in archive, which the cache keeps, does not count here, or None: its run read other files."""
+        from hammer.vlsi import pd_store
+        content = pd_store.file_in_tar(archive, _STORED_LIST)
+        stored = self._renamed(json.loads(content), back=True) if content else {"read": {}, "made": []}
+        # The archive brings its files of the run folder, but what somebody edited there must not get lost.
+        kept = self._note.get("read", {})
+        read = {name: digest for name, digest in stored["read"].items()
+                if not self._in_run_folder(name) or _digest(self._find(name)) not in ("", kept.get(name))}
+        change = self._change({"read": read, "made": stored["made"], "ended": True}, run="cached")
+        if change is None:
+            self._read_for_cache = stored["read"]
+            self._made.update(stored["made"])
+        return change
 
     def _main_results(self, output: Dict[str, Any]) -> List[str]:
         return list(_strings(output.get({"syn": "synthesis.outputs.output_files",

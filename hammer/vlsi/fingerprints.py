@@ -181,6 +181,12 @@ def _file_line(path: str, roots: Roots) -> str:
         return f"UNREADABLE:{tok}:{st.st_size}:{st.st_mtime_ns // 10**9}"
 
 
+def edited_since(lines: Mapping[str, str], roots: Roots = ()) -> Optional[str]:
+    """A file outside the build folder that is no longer as its line says; the stages themselves write those inside."""
+    return next((path for path, line in lines.items() if not line.startswith("MISSING:") and not _in_obj_dir(line)
+                 and file_line(path, roots) != line), None)
+
+
 def skip_name(name: str) -> bool:
     """Editor, VCS, patch and documentation artefacts that never feed a tool."""
     return (name.startswith(".") or name.endswith("~") or (name.startswith("#") and name.endswith("#"))
