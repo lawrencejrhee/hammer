@@ -2540,6 +2540,10 @@ class CLIDriver:
         parser.add_argument("--local", dest="local", default=False, action='store_true',
                             help='Run locally: do NOT pull cached results from the PD store (DB). '
                                  'Dependency checks still apply (use --force to skip those).')
+        # Without these, --sim_tests, --force and --local make the short forms ambiguous.
+        parser.add_argument("--si", "--sim", "--sim_", dest="sim_rundir", default="", help=argparse.SUPPRESS)
+        parser.add_argument("--fo", "--for", dest="formal_rundir", default="", help=argparse.SUPPRESS)
+        parser.add_argument("--lo", dest="log", help=argparse.SUPPRESS)
         # Required arguments for CLI hammer driver.
         parser.add_argument("-o", "--output", default="output.json", required=False,
                             help='Output JSON file for results and modular use of hammer-vlsi. Default: output.json.')

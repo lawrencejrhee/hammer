@@ -331,7 +331,9 @@ class HammerSlurmSubmitCommand(HammerSubmitCommand):
             args.extend(["--partition", self.settings.partition])
         if self.settings.num_cpus is not None:
             # One copy of the tool with num_cpus CPUs; --ntasks alone would launch num_cpus copies.
-            args.extend(["--ntasks", "1", "--cpus-per-task", "%d" % self.settings.num_cpus])
+            args.extend(["--ntasks", "1"])
+            if not any(arg.startswith(("-c", "--cpus-per-")) for arg in self.settings.extra_args or []):
+                args.extend(["--cpus-per-task", "%d" % self.settings.num_cpus])
         if self.settings.extra_args is not None:
             args.extend(self.settings.extra_args)
         return args
