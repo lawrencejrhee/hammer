@@ -45,8 +45,11 @@ There are no other prerequisites to running LVS other than setting the keys desc
 LVS Outputs
 --------------
 * LVS results report and database in ``{OBJ_DIR}/lvs-rundir``
-* A run file: ``{OBJ_DIR}/lvs-rundir/lvs_run_file``
-* A script to interactively view the LVS results: ``{OBJ_DIR}/lvs-rundir/generated_scripts/view_lvs``
+* A run file: ``{OBJ_DIR}/lvs-rundir/lvs_run_file`` (Pegasus: ``pegasuslvsctl``)
+* A script to interactively view the LVS results: ``{OBJ_DIR}/lvs-rundir/generated-scripts/view_lvs``
+
+With Calibre and Pegasus the stage fails when the layout and the netlist do not match or were not compared (not in ``hammer`` mode).
+With ICV and Netgen it passes even after a mismatch or a crash of the tool, so read the results report.
 
 LVS Commands
 --------------

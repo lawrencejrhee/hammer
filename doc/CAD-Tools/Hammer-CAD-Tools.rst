@@ -3,7 +3,7 @@
 Hammer CAD Tools
 ===============================
 
-Hammer currently has open-source CAD tool plugins in the ``hammer/<action>`` folders and three repos for CAD tools from commercial vendors: ``hammer-cadence-plugins``, ``hammer-synopsys-plugins``, and ``hammer-mentor-plugins``. ``hammer-mentor-plugins`` is a private repo since it contains tool-specific commands not yet cleared for public release. Access to them may be granted for Hammer users who already have licenses for those tools. See the note about :ref:`plugins access <plugins-access>` for instructions for how to request access.
+Hammer has its CAD tool plugins in the ``hammer/<action>`` folders, also those for the tools of Cadence and Synopsys. Only the plugins for Siemens Calibre are in a repo of their own, ``hammer-mentor-plugins``. It is private since it contains tool-specific commands not yet cleared for public release. Access may be granted for Hammer users who already have licenses for Calibre. See the note about :ref:`plugins access <plugins-access>` for instructions for how to request access.
 
 The structure of each repository is as follows:
 

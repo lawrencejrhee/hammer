@@ -31,6 +31,10 @@ Synthesis Input Keys
 
         * ``empty``: do not do any clock gating
 
+    * ``genus.phys_flow_effort`` (``"none"``, ``"medium"`` or ``"high"``)
+
+        * Physical synthesis with Innovus. For ``medium`` and ``high``, also set ``par.innovus.innovus_bin`` to the path of Innovus: synthesis does not load the defaults of the P&R tool.
+
 Synthesis Inputs
 -------------------------------
 
@@ -57,8 +61,8 @@ Synthesis Commands
 
 * Synthesis to Place-and-route
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-rundir/syn-output.json --obj_dir OBJ_DIR syn-to-par``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-rundir/syn-output.json -o OBJ_DIR/par-input.json --obj_dir OBJ_DIR syn-to-par``
 
 * Synthesis to Simulation
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-rundir/syn-output.json --obj_dir OBJ_DIR syn-to-sim`` 
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-rundir/syn-output.json -o OBJ_DIR/syn-to-sim_input.json --obj_dir OBJ_DIR syn-to-sim``

@@ -35,7 +35,7 @@ Simulation Input Keys
 
     * ``waveforms`` ([str])
 
-        * List of paths to waveforms to be used for dynamic power analysis. Paths may be relative to the directory in which ``hammer-vlsi`` is called.
+        * List of paths to waveforms to be used for dynamic power analysis. Paths may be relative to the directory in which ``hammer-vlsi`` is called. The VCS plugin hands over only SAIF files, so list its waveforms here yourself.
 
     * ``start_times`` ([TimeValue])
 
@@ -43,7 +43,7 @@ Simulation Input Keys
 
     * ``end_times`` ([TimeValue])
 
-        * List of analysis end times corresponding to each of the ``waveforms`` used for dynamic power analysis.
+        * List of analysis end times corresponding to each of the ``waveforms`` used for dynamic power analysis. Voltus needs a start and an end time for every waveform. It leaves out a waveform without them, and Hammer logs a warning. Joules takes the times of a waveform only from ``report_configs``.
 
     * ``saifs`` ([str])
 
@@ -63,7 +63,7 @@ Simulation Input Keys
         * List of report configs that specify ``PowerReport`` structs.
 
     * ``level`` (FlowLevel)
-        * Power analysis mode for different levels of the VLSI flow. The available options are ``rtl``, ``syn``, and ``par``.
+        * Power analysis mode for different levels of the VLSI flow. The available options are ``rtl``, ``syn``, and ``par``. Joules takes ``rtl`` and ``syn``, Voltus only ``par``.
 
     * ``top_module`` (str)
         * Top RTL module for power analysis.
@@ -72,13 +72,14 @@ Power Inputs
 -------------------------------
 
 Hammer's power analysis can be run with an RTL input, or post-synthesis or post-place-and-route (and with corresponding simulations).
-Auto-translation of of Hammer IR to the power tool from those outputs are accomplished using the ``sim-rtl-to-power``, ``syn-to-power``, ``sim-syn-to-power``, ``par-to-power``, and ``sim-par-to-power`` actions, as demonstrated below.
-The required files for power analysis (database, SAIF, SPEF, etc.) are generated and piped to the power tool from the pre-requisite action's outputs.
+The ``syn-to-power``, ``par-to-power`` and ``sim-to-power`` actions hand the netlist, SPEF and SAIF files to the power tool, as demonstrated below.
+For RTL power, list the RTL in ``power.inputs.input_files`` yourself, in a config file that only this run gets: ``syn-to-power`` adds the netlist to that list.
+After P&R, set ``power.inputs.database`` to ``OBJ_DIR/par-rundir/{TOP_MODULE}_FINAL`` and, without a simulation, ``power.inputs.level`` to ``par``.
 
 Power Outputs
 -------------------------------
 
-The power tool outputs static and active power estimations into the ``OBJ_DIR/power-rundir/`` directory. Exact report format may vary by tool used.
+The power tool outputs static and active power estimations into the ``OBJ_DIR/power-rundir/`` directory. Exact report format may vary by tool used. Voltus writes ``staticPowerReports.{VIEW}``, ``activePowerReports.{VIEW}`` and, for each waveform and SAIF file, ``activePowerReports.{FILE}.{VIEW}``. Joules writes ``reports/{WAVEFORM}.power.rpt`` and, for each SAIF file, ``{FOLDER}.{FILE}.report``.
 
 Power Commands
 -------------------------------
@@ -87,15 +88,15 @@ RTL Power Analysis:
 
 * RTL Sim
 
-    * ``hammer-vlsi -e env.yml -p config.yml --obj_dir OBJ_DIR sim-rtl``
+    * ``hammer-vlsi -e env.yml -p config.yml --obj_dir OBJ_DIR sim``
 
 * Simulation to Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-rtl-output.json -o OBJ_DIR/sim-rtl-to-power_input.json --obj_dir OBJ_DIR sim-rtl-to-power``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-output.json -o OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR sim-to-power``
 
 * Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rtl-to-power_input.json --obj_dir OBJ_DIR power-rtl``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR power``
 
 Post-synthesis Power Analysis:
 
@@ -109,15 +110,15 @@ Post-synthesis Power Analysis:
 
 * Post-Syn Gate Level Sim
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-to-sim_input.json --obj_dir OBJ_DIR sim-syn``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-to-sim_input.json --obj_dir OBJ_DIR sim``
 
 * Simulation to Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-syn-output.json -o OBJ_DIR/sim-syn-to-power_input.json --obj_dir OBJ_DIR sim-syn-to-power``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-output.json -o OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR sim-to-power``
 
 * Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-to-power_input.json -p OBJ_DIR/sim-syn-to-power_input.json --obj_dir OBJ_DIR power-syn``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/syn-to-power_input.json -p OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR power``
 
 Post-P&R Power Analysis:
 
@@ -131,12 +132,12 @@ Post-P&R Power Analysis:
 
 * Post-P&R Gate Level Sim
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/par-to-sim_input.json --obj_dir OBJ_DIR sim-par``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/par-to-sim_input.json --obj_dir OBJ_DIR sim``
 
 * Simulation to Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-par-output.json -o OBJ_DIR/sim-par-to-power_input.json --obj_dir OBJ_DIR sim-par-to-power``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/sim-rundir/sim-output.json -o OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR sim-to-power``
 
 * Power
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/par-to-power_input.json -p OBJ_DIR/sim-par-to-power_input.json --obj_dir OBJ_DIR power-par``
+    * ``hammer-vlsi -e env.yml -p config.yml -p OBJ_DIR/par-to-power_input.json -p OBJ_DIR/sim-to-power_input.json --obj_dir OBJ_DIR power``

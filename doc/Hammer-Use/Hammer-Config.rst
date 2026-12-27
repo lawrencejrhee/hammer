@@ -19,6 +19,7 @@ The `hammer-config library <https://github.com/ucb-bar/hammer/tree/master/hammer
     #) Hammer's ``defaults.yml``
     #) Tool plugin's ``defaults.yml``
     #) Tech plugin's ``defaults.yml``
+    #) Environment configs (using ``-e`` on the command line)
     #) User's Hammer IR (using ``-p`` on the command line)
 
     JSON/YAML files specified with ``-p`` later on the command line have higher precedence and keys appearing later if duplicated in a given file also take precedence. In the examples below, "Level #" will be used to denote the level of precedence of the configuration snippet.
@@ -81,7 +82,7 @@ In Level 1:
 
 .. code-block:: yaml
 
-    foo.flash: yes
+    foo.flash: "yes"
 
 In Level 2 (located at /opt/foo):
 
@@ -103,7 +104,7 @@ Common meta actions
 
   .. code-block:: yaml
 
-    foo.flash: yes
+    foo.flash: "yes"
 
   Meta:
 
@@ -112,7 +113,7 @@ Common meta actions
     foo.pipeline: "${foo.flash}man"
     foo.pipeline_meta: subst
 
-  Result: ``get_setting("foo.flash")`` returns ``yesman``
+  Result: ``get_setting("foo.pipeline")`` returns ``yesman``
 
 * ``lazysubst``: by default, variables are only substituted from previous configs. Using ``lazysubst`` allows us to defer the substitution until the very end.
 
@@ -122,7 +123,7 @@ Common meta actions
 
   .. code-block:: yaml
 
-    foo.flash: yes
+    foo.flash: "yes"
 
   Level 2:
 
@@ -135,9 +136,9 @@ Common meta actions
 
   .. code-block:: yaml
 
-    foo.flash: no
+    foo.flash: "no"
 
-  Result: ``get_setting("foo.flash")`` returns ``yesman``
+  Result: ``get_setting("foo.pipeline")`` returns ``yesman``
 
   Example with ``lazysubst``:
 
@@ -145,7 +146,7 @@ Common meta actions
 
   .. code-block:: yaml
 
-    foo.flash: yes
+    foo.flash: "yes"
 
   Level 2:
 
@@ -158,9 +159,9 @@ Common meta actions
 
   .. code-block:: yaml
     
-    foo.flash: no
+    foo.flash: "no"
 
-  Result: ``get_setting("foo.flash")`` returns ``noman``
+  Result: ``get_setting("foo.pipeline")`` returns ``noman``
 
   In general, putting ``lazy`` in front of all other directives will defer the meta processing until the very end.
 
@@ -170,7 +171,7 @@ Common meta actions
 
   .. code-block:: yaml
 
-    foo.flash: yes
+    foo.flash: "yes"
 
   Level 2:
 

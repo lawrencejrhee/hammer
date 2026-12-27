@@ -75,9 +75,9 @@ P&R Outputs
 * Hierarchical (e.g. Cadence ILMs) and between-step snapshot databases in ``OBJ_DIR/par-rundir``
 * GDSII file with final design: ``{OBJ_DIR}/par-rundir/{TOP_MODULE}.gds``
 * Verilog gate-level netlist: ``{OBJ_DIR}/par-rundir/{TOP_MODULE}.lvs.v``
-* SDF file for post-par simulation: ``{OBJ_DIR}/par-rundir/{TOP_MODULE}.sdf``
+* SDF file for post-par simulation: ``{OBJ_DIR}/par-rundir/{TOP_MODULE}.par.sdf`` (OpenROAD: ``.par.sdf.gz``)
 * Timing reports: ``{OBJ_DIR}/par-rundir/timingReports``
-* A script to open the final chip: ``{OBJ_DIR}/par-rundir/generated_scripts/open_chip``
+* A script to open the final chip: ``{OBJ_DIR}/par-rundir/generated-scripts/open_chip``
 
 P&R output Hammer IR ``{OBJ_DIR}/par-rundir/par-output.json`` is converted to inputs for the DRC, LVS, and simulation tools by the ``par-to-drc``, ``par-to-lvs``, and ``par-to-sim`` actions, respectively.
 
@@ -90,13 +90,13 @@ P&R Commands
 
 * P&R to DRC
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json --obj_dir OBJ_DIR par-to-drc``
+    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json -o {OBJ_DIR}/drc-input.json --obj_dir OBJ_DIR par-to-drc``
 
 * P&R to LVS
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json --obj_dir OBJ_DIR par-to-lvs``
+    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json -o {OBJ_DIR}/lvs-input.json --obj_dir OBJ_DIR par-to-lvs``
 
 * P&R to Simulation
 
-    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json --obj_dir OBJ_DIR par-to-sim``
+    * ``hammer-vlsi -e env.yml -p config.yml -p {OBJ_DIR}/par-rundir/par-output.json -o {OBJ_DIR}/par-to-sim_input.json --obj_dir OBJ_DIR par-to-sim``
 

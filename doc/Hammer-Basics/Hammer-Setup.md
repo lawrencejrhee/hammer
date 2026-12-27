@@ -12,6 +12,9 @@ Note that some tools and technologies have extra setup requirements:
 * [ASAP7 setup directions](https://github.com/ucb-bar/hammer/blob/master/hammer/technology/asap7/README.md)
 * [Sky130 & OpenROAD tools setup](https://hammer-vlsi.readthedocs.io/en/stable/Examples/openroad-sky130.html)
 
+PyPI and `ucb-bar/hammer` hold the original Hammer.
+To install this version, clone `https://github.com/lawrencejrhee/hammer.git` instead and follow its `SLEDGEHAMMER.md`.
+
 ## User Setup
 
 Install the hammer python package from PyPI.
@@ -47,7 +50,7 @@ pip install -e .  # run this after activating your target environment
 
 ### Installing from Another Poetry Project
 
-Hammer tool (e.g. `hammer-cadence-plugins`) and PDK plugin repositories are poetry projects (with a `pyproject.toml` in their root).
+Hammer tool (e.g. `hammer-mentor-plugins`) and PDK plugin repositories are poetry projects (with a `pyproject.toml` in their root).
 To depend on Hammer as a source dependency, first clone Hammer somewhere on your disk.
 Then add this snippet to the tool/PDK plugin repo's `pyproject.toml` (and remove any PyPI dependency on Hammer):
 
@@ -59,7 +62,7 @@ hammer-vlsi = {path = "path/to/hammer", extras = ["asap7"], develop = true}
 
 Run `poetry update` and `poetry install`.
 Do not commit the changes to `pyproject.toml` or `poetry.lock` without first removing the source dependency.
-You only need to specify `extras` if you need the `asap7` optional dependency (gdstk).
+You only need to specify `extras` if you need the `asap7` (gdspy) or `asap7-gdstk` (gdstk) optional dependency.
 
 
 ## Developer Setup
@@ -85,10 +88,10 @@ poetry install
 ```
 
 4. Activate the virtualenv. Within the virtualenv, Hammer is installed and you can access its scripts defined in
-    `pyproject.toml` (in `[tool.poetry.scripts]`)
+    `pyproject.toml` (in `[project.scripts]`)
 
 ```shell
-poetry shell
+source .venv/bin/activate
 hammer-vlsi -h
 ```
 
@@ -152,11 +155,12 @@ Then restart your shell again.
 
 2. Install Python versions
 
-See the `.python-version` file at the root of hammer and install those Python versions using `pyenv`.
+Install the Python versions that `envlist` in `pyproject.toml` names using `pyenv`, and select them, because the `.python-version` file at the root of hammer names only 3.11.
 
 ```shell
 pyenv install 3.9.13
 pyenv install 3.10.6
+pyenv shell 3.9.13 3.10.6
 ```
 
 Once the Python interpreters are installed, run `pyenv versions` from the root of hammer.
@@ -164,8 +168,8 @@ Once the Python interpreters are installed, run `pyenv versions` from the root o
 ```shell
 pyenv versions
   system
-* 3.9.13 (set by .../hammer/.python-version)
-* 3.10.6 (set by .../hammer/.python-version)
+* 3.9.13 (set by PYENV_VERSION environment variable)
+* 3.10.6 (set by PYENV_VERSION environment variable)
 ```
 
 3. From within your `poetry` virtualenv, run `tox`
@@ -191,12 +195,11 @@ tox -e py39 -- -k "lsf" -v
 ### Adding / Updating Dependencies
 
 To add a new Python (`pip`) dependency, modify `pyproject.toml`.
-If the dependency is only used for development, add it under the key `[tool.poetry.dev-dependencies]`, otherwise add it under the key `[tool.poetry.dependencies]`.
-Then run `poetry update` and `poetry install`.
-The updated `poetry.lock` file should be committed to Hammer.
+If the dependency is only used for development, add it to `dev` under `[dependency-groups]`, otherwise add it to `dependencies` under `[project]`.
+Then run `poetry update` to install it, run `uv lock` and commit `uv.lock`.
 
 To update an existing dependency, modify `pyproject.toml` with the new version constraint.
-Run `poetry update` and `poetry install` and commit `poetry.lock`.
+Run `poetry update` and `uv lock`, and commit `uv.lock`.
 
 ### Building Documentation
 
@@ -224,6 +227,5 @@ poetry build
 To publish on TestPyPI:
 
 1. Create an account on [TestPyPi](https://test.pypi.org/)
-2. Note the source repository `testpypi` in `pyproject.toml` under the key `[tool.poetry.source]`
-   - To add another [PyPI repository to poetry](https://python-poetry.org/docs/master/repositories/): `poetry source add <source name> <source url>`
+2. Tell Poetry about it: `poetry config repositories.testpypi https://test.pypi.org/legacy/`
 3. Publish: `poetry publish --repository testpypi -u <username> -p <password>`

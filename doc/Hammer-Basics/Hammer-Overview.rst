@@ -36,7 +36,7 @@ Tech Plugins
 
 A technology plugin consists of two or more files: a ``*.tech.json`` and a ``defaults.yml``.
 
-The ``*.tech.json`` contains pointers to relevant PDK files and fundamental technology constants.  These values are not meant to be overriden, nor can they be for the time being.
+The ``*.tech.json`` contains pointers to relevant PDK files and fundamental technology constants.  These values are not meant to be overriden. To use another file in place of one of the PDK, set ``vlsi.technology.manually_override_pdk_collateral`` to ``true`` and list the file in ``vlsi.technology.override_libraries`` (see ``hammer/config/defaults.yml``).
 
 ``defaults.yml`` sets default technology variables for Hammer to consume, which may be specific to this technology or generic to all. These values may be overriden by design-specific configurations. An example of this is shown in the open-source technology plugins in ``hammer/technology/``, such as ``asap7``, and how to setup a technology plugin is documented in more detail in the :ref:`technology` section.
 
@@ -49,7 +49,7 @@ A Hammer tool plugin actually implements tool-specific steps of the VLSI flow in
 The TCL commands input to the tool are created using technology and design settings provided by the designer.
 
 
-There are currently three Hammer tool plugin repositories for commercial tools: ``hammer-cadence-plugins``, ``hammer-synopsys-plugins``, and ``hammer-mentor-plugins``. In them are tool plugin implementations for actions including synthesis, place-and-route, DRC, LVS, and simulation. ``hammer-cadence-plugins`` and ``hammer-synopsys-plugins`` are publicly available; however, users must request access to ``hammer-mentor-plugins``.
+The plugins for Cadence and Synopsys tools are part of this repository, in ``hammer/`` under their respective actions. The plugins for Siemens (Mentor) tools, such as Calibre, are in a repository of their own, ``hammer-mentor-plugins``; users must request access to it.
 
 .. _plugins-access:
 .. note:: If you are not a UCB BAR or BWRC affiliate and have access to Mentor Graphics (now Siemens) tools, please email hammer-plugins-access@lists.berkeley.edu with a request for access to the hammer-mentor-plugins repository. MAKE SURE TO INCLUDE YOUR GITHUB ID IN YOUR EMAIL AND YOUR ASSOCIATION TO SHOW YOU HAVE LICENSED ACCESS TO THE TOOLS. There will be no support guarantee for the plugin repositories, but users are encouraged to file issues and contribute patches where needed.
@@ -87,7 +87,7 @@ The environment configuration file, which in this case is ``env.yml``, is passed
 The project configuration file is passed in using the ``-p`` flag.
 In this case, there is only one, ``config.yml``, and it needs to set all the required keys for the step of the flow being run.
 Passing in multiple files looks like ``-p config1.yml -p config2.yml``. Refer to the :ref:`config` section for the implications of multiple config files.
-The environment settings take precedence over all project configurations, and are not propagated to the output configuration files after each action.
+The project configurations take precedence over the environment settings, which are not propagated to the output configuration files after each action.
 The order of precedence for the project configs reads from right to left (i.e. each file overrides all files to its left in the command line).
 
 

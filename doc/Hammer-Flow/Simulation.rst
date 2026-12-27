@@ -51,7 +51,7 @@ Simulation Input Keys
 
     * ``parallel_runs`` (int)
 
-        * Maximum number of simulations to run in parallel. -1 denotes all in parallel. 0 or 1 denotes serial execution.
+        * Maximum number of simulations to run in parallel. -1 denotes all in parallel. 0 or 1 denotes serial execution. Xcelium reads neither this key nor ``benchmarks``.
 
     * ``tb_name`` (str)
 
@@ -61,9 +61,9 @@ Simulation Input Keys
 
         * Hierarchical path to the to top level instance of the "dut" from the testbench.
 
-    * ``level`` (``"rtl"`` or ``"gl"``)
+    * ``level`` (``"rtl"``, ``"syn"`` or ``"par"``)
 
-        * This defines whether the simulation being run is at the RTL level or at the gate level.
+        * This defines whether the simulation being run uses the RTL, the netlist after synthesis or the netlist after P&R. Auto-populated after syn-to-sim and par-to-sim.
 
     * ``all_regs`` (str)
 
@@ -84,18 +84,21 @@ Simulation Input Keys
     * ``timing_annotated`` (false or true)
 
         * Setting to false means that the simulation will be entirely functional. Setting to true means that the simulation will be time annotated based on synthesis or P&R results.
+        * With SkyWater's cells, also give ``defines`` a list of its own without ``FUNCTIONAL``, e.g. ``[]``. With ``FUNCTIONAL``, the default there, the cells have no delays.
 
-    * ``saif.mode`` (``"time"``, ``"trigger"``, ``"trigger_raw"``, or ``"full"``)
+    * ``saif.mode`` (``"none"``, ``"time"``, ``"trigger"``, ``"trigger_raw"``, or ``"full"``)
 
-        * ``"time"``: pair with ``saif.mode.start_time`` and ``saif.mode.end_time`` (TimeValue) to dump between 2 timestamps
-        * ``"trigger"``: inserts a trigger into the simulator run script
-        * ``"trigger_raw"``: inserts a given start/end trigger tcl script into the simulator run script. Specify scripts with ``saif.mode.start_trigger_raw`` and ``saif.mode.end_trigger_raw`` (str)
+        * ``"none"``: dump nothing (default)
+        * ``"time"``: pair with ``saif.start_time`` and ``saif.end_time`` (TimeValue) to dump between 2 timestamps
+        * ``"trigger"``: not supported by the VCS and Xcelium plugins
+        * ``"trigger_raw"``: inserts a given start/end trigger tcl script into the simulator run script. Specify scripts with ``saif.start_trigger_raw`` and ``saif.end_trigger_raw`` (str)
         * ``"full"``: dump the full simulation
 
     * ``execution_flags`` ([str])
 
         * Each string in this list will be passed as an option when actually executing the simulation executable generated from the previous arguments.
         * Can also use ``execution_flags_prepend`` and ``execution_flags_append`` for additional execution flags
+        * Xcelium does not read these keys. Give it its flags in ``options``.
 
     * ``execute_sim`` (true or false)
 
@@ -113,7 +116,9 @@ The Hammer simulation tool will initialize register values in the simulation, as
 Simulation Outputs
 -------------------------------
 
-The simulation tool is able to output waveforms for the simulation. All of the relevant outputs of the simulation can be found in ``OBJ_DIR/sim-rundir/``.
+VCS writes a waveform only when your testbench or ``options`` ask for one. With Xcelium, set ``sim.inputs.waveform.type`` to ``VCD``, ``EVCD`` or ``SHM``. All of the relevant outputs of the simulation can be found in ``OBJ_DIR/sim-rundir/``.
+
+The stage fails when the simulator did not run to its end. It does not know whether your test passed: with VCS, a simulation that ends with ``$fatal`` still counts as finished, so read the log. To let Hammer judge your tests (VCS only), list them in ``sim.tests.suites``, set ``execute_sim`` to ``false`` and select them with ``--sim_tests SUITE``.
 
 Simulation Commands
 -------------------------------

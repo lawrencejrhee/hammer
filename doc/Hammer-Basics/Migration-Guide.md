@@ -157,6 +157,8 @@ With this and append `Pathlib` methods like `read_text()` as required:
 importlib.resources.files(self.package).joinpath("tool.options")
 ```
 
+A technology plugin that writes corrected copies of PDK files into its cache folder must set `override_with_cached_files = True` in its class, or name the copies as `cache/<path>` in its tech config. Otherwise Hammer uses the original files.
+
 ## `pyproject.toml`
 
 Plugins that are repositories separate from Hammer must now have a `pyproject.toml` file so that they become poetry projects. Refer to [](poetry_project) for details. 

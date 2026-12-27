@@ -22,7 +22,7 @@ Flow control is specified with the following optional Hammer command-line flags,
 
 As ``hammer-vlsi`` is parsing through the steps for a given tool, it will print debugging information indicating which steps are skipped and which are run.
 
-Certain combinations are not allowed:
+Avoid these combinations. Hammer does not refuse them, but it ignores a flag or runs nothing:
 
 * ``--only_step`` is not compatible with any of the other flags
 * ``--start_before_step`` and ``start_after_step`` may not be specified together
@@ -32,3 +32,9 @@ Certain combinations are not allowed:
 * ``--start_after_step`` and ``--stop_before_step`` may not be the same or adjacent steps
 
 Logically, a target of ``stop_{before|after}_step`` before ``start_{before|after}_step`` will also not run anything (though it is not explicitly checked).
+
+A run that ``--stop_after_step`` or ``--stop_before_step`` ends early is not an error. ``syn``, ``par``, ``drc`` and ``lvs`` are not finished then: run them once more without the flag. ``make`` counts the other stages as finished, so run their "redo" target.
+
+With Genus and Innovus, a run that starts at a later step reads the database ``pre_<step>`` as it is, even if the config has changed since, and its result counts as finished. Without that database the run ends with an error.
+
+In ``hammer`` mode a stopped stage counts as finished too, and nothing checks for the database.

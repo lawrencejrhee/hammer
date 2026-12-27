@@ -46,8 +46,11 @@ DRC Outputs
 --------------
 
 * DRC results report and database in ``{OBJ_DIR}/drc-rundir``
-* A run file: ``{OBJ_DIR}/drc-rundir/drc_run_file``
-* A script to interactively view the DRC results: ``{OBJ_DIR}/drc-rundir/generated_scripts/view_drc``
+* A run file: ``{OBJ_DIR}/drc-rundir/drc_run_file`` (Pegasus: ``pegasusdrcctl``)
+* A script to interactively view the DRC results: ``{OBJ_DIR}/drc-rundir/generated-scripts/view_drc``
+
+DRC violations do not fail the stage, so read the results report.
+With Pegasus the stage fails when the tool did not finish. With ICV, KLayout and Magic it passes then too, so check that this run wrote the report.
 
 DRC Commands
 --------------
