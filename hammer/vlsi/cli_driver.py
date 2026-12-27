@@ -1306,6 +1306,17 @@ class CLIDriver:
                     if verdict in ("NOT COMPARED", "INCORRECT"):
                         driver.database.revert_rerun(stage = "lvs", filename = record)
                         driver.log.error(f"LVS report verdict is {verdict}{detail}")
+                        post_run_func_checked(driver)
+                        full_output = self.get_full_config(driver, output)
+                        for name, config in (("lvs-output.json", output), ("lvs-output-full.json", full_output)):
+                            path = os.path.join(driver.lvs_tool.run_dir, name)
+                            dump_config_to_json_file(path + ".part", config)
+                            # An old time makes the next make run LVS again.
+                            os.utime(path + ".part", (86400, 86400))
+                            os.replace(path + ".part", path)
+                        if driver.dump_history:
+                            dump_config_to_yaml_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output-history.yml"),
+                                                    add_key_history(full_output, key_history))
                         return None
                     if verdict == "CORRECT":
                         driver.log.info(f"LVS report verdict: CORRECT{detail}")
