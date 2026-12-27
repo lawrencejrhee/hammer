@@ -29,6 +29,7 @@ import re
 import stat
 import time
 from pathlib import Path
+from signal import SIGTERM, getsignal, signal
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -236,6 +237,47 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
     finally:
         stop.set()
         t.join(timeout=5)
+
+
+@contextlib.contextmanager
+def _noted_sigterm():
+    """Yields a list that gets an entry when this process gets a SIGTERM and lives on. An Airflow task does, and after
+    sledgehammer cancel it only sees that its tool has ended."""
+    import threading
+    handler, noted = getsignal(SIGTERM), []
+    if not callable(handler) or threading.current_thread() is not threading.main_thread():
+        yield noted
+        return
+
+    def note(signum, frame):
+        noted.append(signum)
+        handler(signum, frame)
+
+    signal(SIGTERM, note)
+    try:
+        yield noted
+    finally:
+        signal(SIGTERM, handler)
+
+
+def _then_record_end(stage_tag, rundir, run_fn):
+    """run_fn, or for a stage with checkpoints one that also notes in the rundir how the run ended."""
+    log_name = _STREAM_LOGS.get(stage_tag)
+    if log_name is None:
+        return run_fn
+
+    def run():
+        from hammer.vlsi import substep_resume
+        cut_off = False
+        with _noted_sigterm() as sigterm:
+            try:
+                return run_fn()
+            except KeyboardInterrupt:
+                cut_off = True
+                raise
+            finally:
+                substep_resume.record_end(rundir, log_name, cut_off or bool(sigterm))
+    return run
 
 
 _STAGE_TOOL_ATTRS = {
@@ -668,6 +710,7 @@ def cache_or_run(
 
     # The stage runs or restores into rundir now, so an older failed store no longer describes what it holds.
     _forget(_pending_path(rundir))
+    run_fn = _then_record_end(stage_tag, rundir, run_fn)
 
     if not is_cache_enabled(driver):
         _info(f"PD cache disabled for {stage_tag} (set HAMMER_PD_CACHE=1 or "

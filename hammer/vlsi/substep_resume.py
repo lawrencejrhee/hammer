@@ -22,9 +22,10 @@ Trust rules, in order:
     describe a different design state: they are deleted and the run starts
     from scratch. When the key cannot be computed or the marker file cannot
     be opened, nothing is resumed and nothing is deleted.
-  * A resume that makes no progress burns its checkpoint: the next attempt
-    uses the next older confirmed one, and when the ladder is exhausted the
-    run starts from scratch. No resume loops on a corrupt database.
+  * After a resumed run that left no later checkpoint to go on from, the next
+    attempt starts at the first step. A database does not hold what the Tcl of
+    an earlier step set, so only a full run may get past the failing step. A
+    resumed run that was killed or interrupted is repeated once before that.
 
 Explicit flow control (``--from_step`` and friends) and ``--force`` always
 win over auto-resume. Gate with ``vlsi.substep_resume.enabled`` or
@@ -200,15 +201,6 @@ def _ck_mtime(rundir: str, step: str) -> float:
         return 0.0
 
 
-def _made_progress(rundir: str, log_name: str) -> bool:
-    """Whether the last attempt confirmed a new checkpoint, timed against the marker it wrote just before running."""
-    try:
-        started = os.path.getmtime(_marker_path(rundir))
-    except OSError:
-        return False
-    return bool(confirmed_checkpoints(rundir, log_name, since=started))
-
-
 def announced_order(rundir: str, log_name: str = "genus.log") -> List[str]:
     """Step names in first-announced order across all log rotations.
 
@@ -331,6 +323,27 @@ def clean_checkpoints(rundir: str) -> None:
         os.unlink(_marker_path(rundir))
     except OSError:
         pass
+
+
+def record_end(rundir: str, log_name: str, cut_off: bool = False) -> None:
+    """Note in the marker how the attempt ended, and whether it confirmed a checkpoint after it wrote the marker. An
+    attempt without this note was killed."""
+    try:
+        marker = _load_marker(rundir)[1]
+        if marker is not None:
+            wrote = confirmed_checkpoints(rundir, log_name, since=os.path.getmtime(_marker_path(rundir)))
+            write_marker(rundir, dict(marker, progress=bool(wrote), cut_off=cut_off))
+    except Exception:
+        pass
+
+
+def _spent_step(marker: Dict[str, Any]) -> Optional[str]:
+    """The step that the last attempt went on from, or None when it may be tried again: the first attempt from a step
+    that was killed or interrupted tells nothing about it. The second does, as a tool that stops at its prompt after an
+    error is interrupted too."""
+    if marker.get("cut_off", True) and not marker.get("second_try"):
+        return None
+    return marker.get("resumed_from")
 
 
 def _drop_foreign_checkpoints(rundir: str, resumed_from: Optional[str],
@@ -577,8 +590,12 @@ def _materialize_db_checkpoint(rec: Dict[str, Any], rundir: str) -> Optional[str
     return None
 
 
-def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str,
-                      skip: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+def _log_start_over(driver: Any, step: str) -> None:
+    _log_info(driver, f"Substep resume: the last run went on from step '{step}' and saved no later checkpoint to go on "
+                      "from, so this run starts from the first step.")
+
+
+def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str) -> Optional[Dict[str, Any]]:
     """No usable local checkpoint: try the database. Downloads the newest
     checkpoint stored for this exact stage key and materializes it into the
     rundir. The row's existence is its trust: it was log-confirmed and
@@ -589,19 +606,16 @@ def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str,
         key = _stage_key(driver, stage_tag)
         if key is None:
             return None
+        marker = read_marker(rundir)
+        last = _spent_step(marker) if marker is not None and marker.get("stage_key") == key else None
+        if last is not None:
+            _log_start_over(driver, last)
+            return None
         from hammer.vlsi import pd_store
         rec = pd_store.fetch_checkpoint(key)
         if rec is None:
             return None
         step = rec["step"]
-        if step in skip:
-            return None
-        # anti-loop: if the previous attempt already resumed from this very
-        # checkpoint and confirmed nothing new, don't fetch it again
-        marker = read_marker(rundir)
-        if marker is not None and marker.get("stage_key") == key:
-            if step in marker.get("burned", []) or step == marker.get("resumed_from"):
-                return None
         problem = _materialize_db_checkpoint(rec, rundir)
         if problem is not None:
             _log_warning(driver, f"Checkpoint pre_{step} in the database cannot be used here: {problem}. "
@@ -693,33 +707,31 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
                     return None  # genuinely completed; dep-check/cache own this
             except OSError:
                 return None
-        burned = list(marker.get("burned", []))
-        # a resume that produced no new confirmed checkpoint made no progress:
-        # burn that rung so we step down the ladder instead of looping
-        last = marker.get("resumed_from")
-        if last is not None and last not in burned and not _made_progress(rundir, log_name):
-            burned.append(last)
-        candidates = [c for c in confirmed if c not in burned]
+        candidates = confirmed
         # The ceiling is positional in ANNOUNCED (step) order, which survives
-        # both a burned ceiling step and mixed-generation rundirs, where an
-        # old run's late-step checkpoint has an earlier mtime than a fresh
-        # attempt's early-step one.
+        # mixed-generation rundirs, where an old run's late-step checkpoint
+        # has an earlier mtime than a fresh attempt's early-step one.
         ceiling = _RESUME_CEILING.get(log_name)
         announced = announced_order(rundir, log_name)
         if ceiling and ceiling in announced:
             allowed = set(announced[: announced.index(ceiling) + 1])
             candidates = [c for c in candidates if c in allowed]
-        if not candidates:
-            # the database still holds the burned rungs (pushed after each failure); drop them so they are not fetched again
-            if burned and _db_enabled(driver):
+        last = _spent_step(marker)
+        if last is not None and (not candidates or candidates[-1] == last or not marker.get("progress", True)):
+            _log_start_over(driver, last)
+            # drop the copies that the failed runs pushed to the database, so that none of them is fetched
+            if _db_enabled(driver):
                 try:
                     from hammer.vlsi import pd_store
-                    for s in burned:
+                    for s in dict.fromkeys([*confirmed, last]):
                         pd_store.delete_checkpoints(stage_key=key, step=s)
                 except Exception:
                     pass
             clean_checkpoints(rundir)
-            return _db_fallback_plan(driver, stage_tag, rundir, skip=burned)
+            return None
+        if not candidates:
+            clean_checkpoints(rundir)
+            return _db_fallback_plan(driver, stage_tag, rundir)
         step = candidates[-1]
         # measured time of the completed steps, from checkpoint mtimes: the
         # span from the first confirmed boundary to the resume point. This is
@@ -731,9 +743,6 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
             saved = max(0.0, t1 - t0)
         except OSError:
             pass
-        if burned != marker.get("burned", []):
-            marker["burned"] = burned
-            write_marker(rundir, marker)
         return {"step": step, "saved_seconds": saved,
                 "saved_cpu_seconds": _cpu_saved(rundir, confirmed[0], step),
                 "key": key}
@@ -747,9 +756,8 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
                    step_names: Sequence[str] = ()) -> None:
     """Stamp the marker for the attempt that is about to run.
 
-    Keeps the burned ladder when the inputs are unchanged; a new stage key
-    starts fresh (the old ladder belonged to different inputs) and drops the
-    old inputs' checkpoints past where this attempt starts.
+    A new stage key drops the old inputs' checkpoints past where this attempt
+    starts.
     """
     try:
         key = _stage_key(driver, stage_tag)
@@ -761,7 +769,6 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
         if old is None or old.get("stage_key") != key:
             _drop_foreign_checkpoints(rundir, resumed_from, start_step,
                                       start_inclusive, log_name, step_names)
-        burned = list(old.get("burned", [])) if old and old.get("stage_key") == key else []
         # lineage of config keys this rundir has attempted: lets a later
         # success clear the database rows its own earlier (differently
         # configured) attempts pushed, without touching anyone else's
@@ -773,7 +780,8 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
             "stage_key": key,
             "ts": time.time(),
             "resumed_from": resumed_from,
-            "burned": burned,
+            "second_try": bool(old and resumed_from and old.get("stage_key") == key
+                               and old.get("resumed_from") == resumed_from),
             "key_history": history[-10:],
         })
     except Exception:

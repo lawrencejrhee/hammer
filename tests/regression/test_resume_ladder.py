@@ -1,10 +1,9 @@
-import json
 import os
 
 import pytest
 
 from hammer.vlsi import pd_store, substep_resume
-from hammer.vlsi.substep_resume import MARKER_NAME, plan_resume
+from hammer.vlsi.substep_resume import MARKER_NAME, plan_resume, record_attempt, record_end
 
 
 def _attempt(rundir, log, steps, t):
@@ -17,12 +16,8 @@ def _attempt(rundir, log, steps, t):
     os.utime(rundir / log, (t + len(steps), t + len(steps)))
 
 
-def _start(rundir, resumed_from, t, burned=None):
-    """Stamp the marker as record_attempt does just before the tool runs."""
-    old = json.loads((rundir / MARKER_NAME).read_text()) if (rundir / MARKER_NAME).exists() else {}
-    burned = old.get("burned", []) if burned is None else burned
-    (rundir / MARKER_NAME).write_text(json.dumps(
-        {"stage_key": "K", "resumed_from": resumed_from, "burned": burned}))
+def _start(rundir, resumed_from, t):
+    record_attempt(None, "synthesis", str(rundir), resumed_from)
     os.utime(rundir / MARKER_NAME, (t, t))
 
 
@@ -65,7 +60,7 @@ def _plan(rundir):
 
 
 class TestResumeLadder:
-    def test_corrupt_lower_checkpoint_is_burned(self, tmp_path, resume_env) -> None:
+    def test_corrupt_checkpoint_is_tried_once(self, tmp_path, resume_env) -> None:
         _start(tmp_path, None, 900)
         _attempt(tmp_path, "genus.log", ["a", "b", "c"], 1000)
         planned = []
@@ -77,40 +72,41 @@ class TestResumeLadder:
             _start(tmp_path, step, 2000 + 1000 * i)
             (tmp_path / f"genus.log{i + 1}").write_text("ERROR: failed to load checkpoint\n")
             os.utime(tmp_path / f"genus.log{i + 1}", (2500 + 1000 * i,) * 2)
-        assert planned == ["c", "b", "a", None]
+            record_end(str(tmp_path), "genus.log")
+        assert planned == ["c", None]
 
-    def test_a_resume_that_made_progress_keeps_its_rung(self, tmp_path, resume_env) -> None:
+    def test_a_resume_that_made_progress_is_resumed_at_its_newest_checkpoint(self, tmp_path, resume_env) -> None:
         _start(tmp_path, None, 900)
         _attempt(tmp_path, "genus.log", ["a", "b", "c"], 1000)
-        _start(tmp_path, "b", 2000, burned=["c"])
+        _start(tmp_path, "b", 2000)
         _attempt(tmp_path, "genus.log1", ["c"], 2100)
-        assert _plan(tmp_path) == "b"
-        assert json.loads((tmp_path / MARKER_NAME).read_text())["burned"] == ["c"]
+        record_end(str(tmp_path), "genus.log")
+        assert _plan(tmp_path) == "c"
 
 
 class TestExhaustedLadder:
-    def _burned_rundir(self, tmp_path):
+    def _failed_resume(self, tmp_path):
         _start(tmp_path, None, 900)
         _attempt(tmp_path, "genus.log", ["x"], 1000)
         _start(tmp_path, "x", 2000)
+        record_end(str(tmp_path), "genus.log")
         return tmp_path
 
-    def test_burned_db_checkpoint_is_not_fetched_again(self, tmp_path, resume_env, monkeypatch) -> None:
+    def test_failed_db_checkpoint_is_not_fetched_again(self, tmp_path, resume_env, monkeypatch) -> None:
         monkeypatch.setenv("HAMMER_DB_CHECKPOINTS", "1")
         db = _FakeDb(monkeypatch, [("K", "x")])
-        assert _plan(self._burned_rundir(tmp_path)) is None
+        assert _plan(self._failed_resume(tmp_path)) is None
         assert db.deleted == [("K", "x")] and db.materialized == []
 
-    def test_unburned_db_checkpoint_is_still_offered(self, tmp_path, resume_env, monkeypatch) -> None:
+    def test_other_db_checkpoints_are_neither_fetched_nor_deleted(self, tmp_path, resume_env, monkeypatch) -> None:
         monkeypatch.setenv("HAMMER_DB_CHECKPOINTS", "1")
         db = _FakeDb(monkeypatch, [("K", "y"), ("K", "x"), ("other", "x")])
-        plan = plan_resume(None, "synthesis", str(self._burned_rundir(tmp_path)), "syn-output.json", "genus.log")
-        assert plan is not None and plan["step"] == "y" and plan["source"] == "database"
-        assert db.rows == [("K", "y"), ("other", "x")]
+        assert _plan(self._failed_resume(tmp_path)) is None
+        assert db.materialized == [] and db.rows == [("K", "y"), ("other", "x")]
 
     def test_db_checkpoints_off_makes_no_db_call(self, tmp_path, resume_env, monkeypatch) -> None:
         db = _FakeDb(monkeypatch, [("K", "x")])
-        assert _plan(self._burned_rundir(tmp_path)) is None
+        assert _plan(self._failed_resume(tmp_path)) is None
         assert db.fetches == 0 and db.deleted == []
 
     def test_no_loop_across_reruns(self, tmp_path, resume_env, monkeypatch) -> None:
@@ -129,6 +125,7 @@ class TestExhaustedLadder:
             else:
                 (tmp_path / f"genus.log{i + 1}").write_text("ERROR: failed to load checkpoint\n")
                 os.utime(tmp_path / f"genus.log{i + 1}", (2500 + 1000 * i,) * 2)
+            record_end(str(tmp_path), "genus.log")
             db.rows.append(("K", "x"))
         assert planned == ["x", None, "x", None]
         assert db.materialized == []

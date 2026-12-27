@@ -7,7 +7,7 @@ import pytest
 
 from hammer.config import HammerJSONEncoder
 from hammer.vlsi import CLIDriver, rtl_check, substep_resume
-from hammer.vlsi.substep_resume import MARKER_NAME, plan_resume, record_attempt
+from hammer.vlsi.substep_resume import MARKER_NAME, plan_resume, record_attempt, record_end
 
 
 def _attempt(rundir, log, steps, t):
@@ -66,6 +66,7 @@ class TestCompletedRunAfterKeyChange:
         started = _start(tmp_path, "a")
         (tmp_path / "genus.log2").write_text("ERROR: failed to load checkpoint\n")
         os.utime(tmp_path / "genus.log2", (started + 10, started + 10))
+        record_end(str(tmp_path), "genus.log")
         assert _plan(tmp_path) is None
 
     def test_same_inputs_keep_the_completed_runs_checkpoints(self, tmp_path, key) -> None:
