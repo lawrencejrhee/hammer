@@ -1005,6 +1005,13 @@ power.inputs:
   #   "par" for post-par power analysis
   # type: FlowLevel
 
+  activity_from: null # Optional: Which simulation gives power-syn and power-par their activity.
+  # Valid options are:
+  #   null for the simulation of the same netlist, sim-syn or sim-par
+  #   "rtl" for sim-rtl, which is much faster. Its activity is matched by the names of the registers. Let the test
+  #         bench run the RTL with the clock period of the netlist, because the power depends on it.
+  # type: Optional[str]
+
   start_times: [] # Optional: A list of analysis start times corresponding to each waveform used for dynamic power analysis.
   # type: Optional[List[str]]
 

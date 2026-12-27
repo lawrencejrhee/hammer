@@ -637,6 +637,9 @@ power.inputs:
   # type: FlowLevel
   level: str
 
+  # Optional: Which simulation gives power-syn and power-par their activity: "rtl" for sim-rtl
+  activity_from: Optional[str]
+
   # Optional: A list of analysis start times corresponding to each waveform used for dynamic power analysis.
   # type: Optional[List[str]]
   start_times: list[str]

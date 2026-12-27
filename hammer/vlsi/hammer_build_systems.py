@@ -4,7 +4,7 @@
 #  See LICENSE for licence details.
 
 from .driver import HammerDriver
-from hammer.config.config_src import STAGE_CONFIG_STAGES
+from hammer.config.config_src import STAGE_CONFIG_STAGES, load_config_from_string
 
 import contextlib
 import getpass
@@ -37,7 +37,7 @@ STAGE_CONFIG_PREFIX = "vlsi.core.stage_configs."
 
 
 class StageConfigError(ValueError):
-    """vlsi.core.stage_configs names a stage that does not exist or a file that is missing."""
+    """A config that the build cannot use, such as a file in vlsi.core.stage_configs that is missing."""
 
 
 def stage_config_files(driver: HammerDriver) -> Dict[str, List[str]]:
@@ -82,6 +82,25 @@ def _add_stage_config_slots(make_text: str) -> str:
         inputs = match["inputs"] + confs if match["inputs"].startswith("{p_") else confs + match["inputs"]
         return match["head"] + inputs + match["rest"]
     return _MAKE_RECIPE.sub(slot, make_text)
+
+
+def activity_from_rtl(driver: HammerDriver) -> bool:
+    """Whether power-syn and power-par take the activity of sim-rtl (power.inputs.activity_from)."""
+    key = "power.inputs.activity_from"
+    source = driver.database.get_setting(key)
+    if source not in (None, "rtl"):
+        raise StageConfigError(f"{key} is {source!r}. Set it to rtl or leave it out.")
+    readers = {path: stage for stage, paths in stage_config_files(driver).items() for path in paths}
+    project = zip(map(os.path.realpath, driver.options.project_configs), driver.project_configs)
+    common = None  # type: Optional[str]
+    for config in [*driver.database.environment, *(config for path, config in project if path not in readers)]:
+        common = config.get(key, common)
+    for path, stage in readers.items():
+        with open(path) as f:
+            own = load_config_from_string(f.read(), path.endswith(".yml"))
+        if own.get(key, common) != common:
+            raise StageConfigError(f"Only {stage} reads {path}. Set {key} in a config that every stage gets.")
+    return source == "rtl"
 
 
 def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None]) -> dict:
@@ -265,8 +284,8 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         {sim_syn_out}: {sim_syn_in} $(HAMMER_SIM_SYN_DEPENDENCIES)
         \t$(HAMMER_EXEC) {env_confs} -p {sim_syn_in} $(HAMMER_EXTRA_ARGS) --sim_rundir {sim_syn_run_dir} --obj_dir {obj_dir} sim{suffix}
 
-        {power_sim_syn_in}: {sim_syn_out}
-        \t$(HAMMER_EXEC) {env_confs} -p {sim_syn_out} $(HAMMER_EXTRA_ARGS) -o {power_sim_syn_in} --obj_dir {obj_dir} sim-to-power
+        {power_sim_syn_in}: {activity_syn}
+        \t$(HAMMER_EXEC) {env_confs} -p {activity_syn} $(HAMMER_EXTRA_ARGS) -o {power_sim_syn_in} --obj_dir {obj_dir} {to_power_syn}
 
         {power_syn_in}: {syn_out}
         \t$(HAMMER_EXEC) {env_confs} -p {syn_out} $(HAMMER_EXTRA_ARGS) -o {power_syn_in} --obj_dir {obj_dir} syn-to-power
@@ -286,8 +305,8 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         {sim_par_out}: {sim_par_in} $(HAMMER_SIM_PAR_DEPENDENCIES)
         \t$(HAMMER_EXEC) {env_confs} -p {sim_par_in} $(HAMMER_EXTRA_ARGS) --sim_rundir {sim_par_run_dir} --obj_dir {obj_dir} sim{suffix}
 
-        {power_sim_par_in}: {sim_par_out}
-        \t$(HAMMER_EXEC) {env_confs} -p {sim_par_out} $(HAMMER_EXTRA_ARGS) -o {power_sim_par_in} --obj_dir {obj_dir} sim-to-power
+        {power_sim_par_in}: {activity_par}
+        \t$(HAMMER_EXEC) {env_confs} -p {activity_par} $(HAMMER_EXTRA_ARGS) -o {power_sim_par_in} --obj_dir {obj_dir} {to_power_par}
 
         {power_par_in}: {par_out}
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {power_par_in} --obj_dir {obj_dir} par-to-power
@@ -359,7 +378,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         \t$(HAMMER_EXEC) {env_confs} -p {sim_syn_in} $(HAMMER_EXTRA_ARGS) --sim_rundir {sim_syn_run_dir} --obj_dir {obj_dir} sim{suffix}
 
         redo-sim-syn-to-power{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} -p {sim_syn_out} $(HAMMER_EXTRA_ARGS) -o {power_sim_syn_in} --obj_dir {obj_dir} sim-to-power
+        \t$(HAMMER_EXEC) {env_confs} -p {activity_syn} $(HAMMER_EXTRA_ARGS) -o {power_sim_syn_in} --obj_dir {obj_dir} {to_power_syn}
 
         redo-syn-to-par{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {syn_out} $(HAMMER_EXTRA_ARGS) -o {par_in} --obj_dir {obj_dir} syn-to-par
@@ -377,7 +396,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         \t$(HAMMER_EXEC) {env_confs} -p {sim_par_in} $(HAMMER_EXTRA_ARGS) --sim_rundir {sim_par_run_dir} --obj_dir {obj_dir} sim{suffix}
 
         redo-sim-par-to-power{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} -p {sim_par_out} $(HAMMER_EXTRA_ARGS) -o {power_sim_par_in} --obj_dir {obj_dir} sim-to-power
+        \t$(HAMMER_EXEC) {env_confs} -p {activity_par} $(HAMMER_EXTRA_ARGS) -o {power_sim_par_in} --obj_dir {obj_dir} {to_power_par}
 
         redo-par-to-power{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {power_par_in} --obj_dir {obj_dir} par-to-power
@@ -423,6 +442,9 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
 
         """)
     make_text = _add_stage_config_slots(make_text)
+    from_rtl = activity_from_rtl(driver)
+    to_power_syn, to_power_par = [f"rtl-activity-to-power-{level}" if from_rtl else "sim-to-power"
+                                  for level in ("syn", "par")]
 
     if not dependency_graph:
         # Flat flow
@@ -483,6 +505,9 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
             par_to_syn=par_to_syn,
             p_sim_rtl_in=p_sim_rtl_in, sim_rtl_out=sim_rtl_out, sim_rtl_run_dir=sim_rtl_run_dir,
             sim_syn_in=sim_syn_in, sim_syn_out=sim_syn_out, sim_syn_run_dir=sim_syn_run_dir,
+            activity_syn=sim_rtl_out if from_rtl else sim_syn_out,
+            activity_par=sim_rtl_out if from_rtl else sim_par_out,
+            to_power_syn=to_power_syn, to_power_par=to_power_par,
             power_sim_rtl_in=power_sim_rtl_in, power_rtl_out=power_rtl_out, power_rtl_run_dir=power_rtl_run_dir,
             sim_par_in=sim_par_in, sim_par_out=sim_par_out, sim_par_run_dir=sim_par_run_dir,
             p_syn_in=p_syn_in, syn_out=syn_out, par_in=par_in, par_out=par_out,
@@ -574,6 +599,9 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
                 p_sim_rtl_in=p_sim_rtl_in, sim_rtl_out=sim_rtl_out, sim_rtl_run_dir=sim_rtl_run_dir,
                 power_sim_rtl_in=power_sim_rtl_in, power_rtl_out=power_rtl_out, power_rtl_run_dir=power_rtl_run_dir,
                 sim_syn_in=sim_syn_in, sim_syn_out=sim_syn_out, sim_syn_run_dir=sim_syn_run_dir,
+                activity_syn=sim_rtl_out if from_rtl else sim_syn_out,
+                activity_par=sim_rtl_out if from_rtl else sim_par_out,
+                to_power_syn=to_power_syn, to_power_par=to_power_par,
                 sim_par_in=sim_par_in, sim_par_out=sim_par_out, sim_par_run_dir=sim_par_run_dir,
                 p_syn_in=p_syn_in, syn_out=syn_out, par_in=par_in, par_out=par_out,
                 power_sim_syn_in=power_sim_syn_in, power_syn_in=power_syn_in, power_syn_out=power_syn_out, power_syn_run_dir=power_syn_run_dir,
@@ -729,6 +757,8 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
         STAGE_CONFIGS = {stage_files!r}
         _STAGE_ONLY_CONFIGS = {{path for files in STAGE_CONFIGS.values() for path in files}}
         TOOLS_CHOICES = sorted(PROJ_CONFS_BY_TOOLS.keys())
+        # power.inputs.activity_from: whether power_syn and power_par take the activity of sim_rtl.
+        ACTIVITY_FROM_RTL = {activity_from_rtl(driver)}
 
         def _selected_proj_configs(context):
             \"\"\"Project configs for the trigger's 'tools' choice: dag_run.conf, then params, then DEFAULT_TOOLS.\"\"\"
@@ -987,7 +1017,7 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
     output += textwrap.dedent("""
         @task
         def sim_rtl(suffix, p_sim_rtl_in, sim_rtl_run_dir, **context):
-            if should_run_stage('sim_rtl', context) or should_run_stage('power_rtl', context):
+            if should_run_stage('sim_rtl', context):
                 if p_sim_rtl_in == PROJ_CONFIGS:
                     p_sim_rtl_in = _selected_proj_configs(context)
                 flags = []
@@ -999,9 +1029,9 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
                 raise AirflowSkipException("sim_rtl task skipped")
 
         @task
-        def sim_to_power(sim_rtl_out, power_sim_rtl_in, **context):
-            if should_run_stage('power_rtl', context) or should_run_stage('power_syn', context) or should_run_stage('power_par', context):
-                run_hammer_action("sim-to-power", ["-p", sim_rtl_out, "-o", power_sim_rtl_in])
+        def sim_to_power(sim_rtl_out, power_sim_rtl_in, action="sim-to-power", **context):
+            if should_run_stage('sim_to_power', context):
+                run_hammer_action(action, ["-p", sim_rtl_out, "-o", power_sim_rtl_in])
             else:
                 raise AirflowSkipException("sim-to-power skipped")
 
@@ -1026,14 +1056,14 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
 
         @task
         def syn_to_sim(syn_out, sim_syn_in, **context):
-            if should_run_stage('sim_syn', context) or should_run_stage('power_syn', context):
+            if should_run_stage('sim_syn', context):
                 run_hammer_action("syn-to-sim", ["-p", syn_out, "-o", sim_syn_in])
             else:
                 raise AirflowSkipException("syn-to-sim skipped")
 
         @task
         def sim_syn(suffix, sim_syn_in, sim_syn_run_dir, **context):
-            if should_run_stage('sim_syn', context) or should_run_stage('power_syn', context):
+            if should_run_stage('sim_syn', context):
                 run_hammer_action(f"sim{suffix}", ["-p", sim_syn_in, "--sim_rundir", sim_syn_run_dir])
             else:
                 raise AirflowSkipException("sim_syn task skipped")
@@ -1068,14 +1098,14 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
 
         @task
         def par_to_sim(par_out, sim_par_in, **context):
-            if should_run_stage('sim_par', context) or should_run_stage('power_par', context):
+            if should_run_stage('sim_par', context):
                 run_hammer_action("par-to-sim", ["-p", par_out, "-o", sim_par_in])
             else:
                 raise AirflowSkipException("par-to-sim skipped")
 
         @task
         def sim_par(suffix, sim_par_in, sim_par_run_dir, **context):
-            if should_run_stage('sim_par', context) or should_run_stage('power_par', context):
+            if should_run_stage('sim_par', context):
                 run_hammer_action(f"sim{suffix}", ["-p", sim_par_in, "--sim_rundir", sim_par_run_dir])
             else:
                 raise AirflowSkipException("sim_par task skipped")
@@ -1375,7 +1405,9 @@ def hammer_dag():
             s_to_sim = syn_to_sim(paths_dict['syn_out'], paths_dict['sim_syn_in'])
             s_syn = sim_syn(suffix, paths_dict['sim_syn_in'], paths_dict['sim_syn_run_dir'])
             s_to_p = syn_to_power(paths_dict['syn_out'], paths_dict['power_syn_in'])
-            s_syn_to_p = sim_to_power(paths_dict['sim_syn_out'], paths_dict['power_sim_syn_in'])
+            s_syn_to_p = sim_to_power(paths_dict['sim_rtl_out' if ACTIVITY_FROM_RTL else 'sim_syn_out'],
+                                      paths_dict['power_sim_syn_in'],
+                                      "rtl-activity-to-power-syn" if ACTIVITY_FROM_RTL else "sim-to-power")
             p_syn = power_syn(suffix, paths_dict['power_sim_syn_in'], paths_dict['power_syn_in'], paths_dict['power_syn_run_dir'])
 
             # Post-Synthesis Verification Steps
@@ -1392,7 +1424,9 @@ def hammer_dag():
             p_to_sim = par_to_sim(paths_dict['par_out'], paths_dict['sim_par_in'])
             s_par = sim_par(suffix, paths_dict['sim_par_in'], paths_dict['sim_par_run_dir'])
             p_to_p = par_to_power(paths_dict['par_out'], paths_dict['power_par_in'])
-            s_par_to_p = sim_to_power(paths_dict['sim_par_out'], paths_dict['power_sim_par_in'])
+            s_par_to_p = sim_to_power(paths_dict['sim_rtl_out' if ACTIVITY_FROM_RTL else 'sim_par_out'],
+                                      paths_dict['power_sim_par_in'],
+                                      "rtl-activity-to-power-par" if ACTIVITY_FROM_RTL else "sim-to-power")
             p_par = power_par(suffix, paths_dict['power_sim_par_in'], paths_dict['power_par_in'], paths_dict['power_par_run_dir'])
 
             p_to_form = par_to_formal(paths_dict['par_out'], paths_dict['formal_par_in'])
@@ -1410,14 +1444,16 @@ def hammer_dag():
             s_rtl >> s_rtl_to_p >> p_rtl
             
             s_node >> [s_to_sim, s_to_p, s_to_form, s_to_time, s_to_par]
-            s_to_sim >> s_syn >> s_syn_to_p
+            s_to_sim >> s_syn
+            (s_rtl if ACTIVITY_FROM_RTL else s_syn) >> s_syn_to_p
             [s_to_p, s_syn_to_p] >> p_syn
             s_to_form >> f_syn
             s_to_time >> t_syn
             
             s_to_par >> p_node
             p_node >> [p_to_sim, p_to_p, p_to_form, p_to_time, p_to_drc, p_to_lvs]
-            p_to_sim >> s_par >> s_par_to_p
+            p_to_sim >> s_par
+            (s_rtl if ACTIVITY_FROM_RTL else s_par) >> s_par_to_p
             [p_to_p, s_par_to_p] >> p_par
             p_to_form >> f_par
             p_to_time >> t_par

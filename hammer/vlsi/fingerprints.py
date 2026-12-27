@@ -1075,6 +1075,8 @@ _READERS: Tuple[Reader, ...] = (
     Reader("par", ("innovus", "mockpar", "openroad"), (ILM_OUTPUT_KEY,)),
     Reader("timing", ("tempus",), (ILM_OUTPUT_KEY,)),
     Reader("formal", ("conformal",), ("synthesis.inputs.defines", "synthesis.inputs.include_dirs")),
+    Reader("sim", ("vcs", "xcelium"), ("power.inputs.activity_from",),
+           when=lambda db: db.get("power.inputs.activity_from") == "rtl"),
 )
 
 _DIR_INPUTS: Tuple[DirInput, ...] = (

@@ -234,6 +234,7 @@ BRIDGE_ACTIONS = frozenset({
     "synthesis_to_par_action", "synthesis_to_sim_action", "par_to_sim_action", "hier_par_to_syn_action",
     "par_to_drc_action", "par_to_lvs_action", "syn_to_power_action", "par_to_power_action", "sim_to_power_action",
     "synthesis_to_formal_action", "par_to_formal_action", "synthesis_to_timing_action", "par_to_timing_action",
+    "rtl_activity_to_power_syn_action", "rtl_activity_to_power_par_action",
 })
 
 def dump_config_to_yaml_file(output_path: str, config: dict) -> None:
@@ -462,6 +463,10 @@ class CLIDriver:
             "par_to_power": self.par_to_power_action,
             "sim-to-power": self.sim_to_power_action,
             "sim_to_power": self.sim_to_power_action,
+            "rtl-activity-to-power-syn": self.rtl_activity_to_power_syn_action,
+            "rtl_activity_to_power_syn": self.rtl_activity_to_power_syn_action,
+            "rtl-activity-to-power-par": self.rtl_activity_to_power_par_action,
+            "rtl_activity_to_power_par": self.rtl_activity_to_power_par_action,
             "formal": self.formal_action,
             "synthesis_to_formal": self.synthesis_to_formal_action,
             "synthesis-to-formal": self.synthesis_to_formal_action,
@@ -1384,6 +1389,12 @@ class CLIDriver:
                 else:
                     post_load_func_checked(driver)
                 assert driver.sim_tool is not None, "load_sim_tool was unsuccessful"
+                level = driver.sim_tool.level
+                if (level.is_gatelevel() and os.path.basename(driver.sim_tool.run_dir).startswith("sim-rtl-")
+                        and driver.database.get_setting("power.inputs.activity_from") == "rtl"):
+                    driver.log.error(f"sim-rtl got sim.inputs.level: {level}, so it would not simulate the RTL. If "
+                                     f"your Makefile picks the configs by the target, type: make sim-rtl power-{level}")
+                    return None
                 def run_sim_tool() -> Tuple[bool, dict]:
                     return driver.run_sim(
                         driver.sim_tool.get_tool_hooks() + \
@@ -1431,6 +1442,7 @@ class CLIDriver:
                 else:
                     post_load_func_checked(driver)
                 assert driver.power_tool is not None, "load_power_tool was unsuccessful"
+                self._warn_about_activity(driver)
                 from hammer.vlsi import substep_resume
                 if substep_resume.is_enabled(driver):
                     again = self.force_rerun or self._explicit_flow_control
@@ -1628,6 +1640,51 @@ class CLIDriver:
             return None
         else:
             return self.get_full_config(driver, power_input_only)
+
+    def rtl_activity_to_power_syn_action(self, driver: HammerDriver,
+                                         append_error_func: Callable[[str], None]) -> Optional[dict]:
+        """sim-to-power for a power-syn that takes the activity of sim-rtl."""
+        return self._rtl_activity_to_power(driver, append_error_func, "syn")
+
+    def rtl_activity_to_power_par_action(self, driver: HammerDriver,
+                                         append_error_func: Callable[[str], None]) -> Optional[dict]:
+        """sim-to-power for a power-par that takes the activity of sim-rtl."""
+        return self._rtl_activity_to_power(driver, append_error_func, "par")
+
+    def _rtl_activity_to_power(self, driver: HammerDriver, append_error_func: Callable[[str], None],
+                               level: str) -> Optional[dict]:
+        key = "power.inputs.activity_from"
+        if driver.database.get_setting(key) != "rtl":
+            driver.log.error(f"This build takes the activity of sim-rtl, but {key} is not rtl. Set it, or delete "
+                             f"hammer.d in {driver.obj_dir} and run buildfile again.")
+            return None
+        simulation = next((config for config in driver.project_configs if "sim.outputs.output_level" in config), {})
+        complete = simulation.get("vlsi.builtins.is_complete", bool(simulation))
+        if complete and not any(config.get(key) == "rtl" for config in [simulation, *driver.database.environment]):
+            driver.log.error(f"sim-rtl ran without {key}: rtl, which also records the registers in arrays. Run it "
+                             "again, for example with make redo-sim-rtl.")
+            return None
+        activity = self.sim_to_power_action(driver, append_error_func)
+        return activity and {**activity, "power.inputs.level": level}
+
+    @staticmethod
+    def _warn_about_activity(driver: HammerDriver) -> None:
+        """Say so when a netlist gets its activity from another simulation than power.inputs.activity_from names."""
+        tool, source = driver.power_tool, driver.database.get_setting("power.inputs.activity_from")
+        simulated = driver.project_config.get("sim.outputs.output_level")
+        if tool is None or not tool.level.is_gatelevel():
+            return
+        if simulated and source != ("rtl" if simulated == "rtl" else None):
+            driver.log.warning(f"power.inputs.activity_from is {source or 'not set'}, but this activity is from "
+                               f"sim-{simulated}. To use sim-rtl, set it to rtl in a config that every stage gets, "
+                               f"delete hammer.d in {driver.obj_dir} and run buildfile again.")
+        elif source == "rtl":
+            reported = [report.waveform_path for report in tool.get_power_report_configs()]
+            old = [path for path in sorted({*tool.waveforms, *tool.saifs, *reported})
+                   if re.match("sim-(syn|par)-", os.path.relpath(path, driver.obj_dir))]
+            if old:
+                driver.log.warning("power.inputs.activity_from is rtl, so no stage makes these files again. Name those "
+                                   f"of sim-rtl in the power config instead: {', '.join(old)}")
 
     def synthesis_to_formal_action(self, driver: HammerDriver, append_error_func: Callable[[str], None]) -> Optional[dict]:
         """Create a full config to run the output."""

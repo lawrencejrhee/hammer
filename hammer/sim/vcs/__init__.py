@@ -299,6 +299,8 @@ class VCS(HammerSimTool, SynopsysTool):
                 elif saif_mode == "full":
                     pass
                 # start saif
+                if self.get_setting("power.inputs.activity_from") == "rtl":
+                    find_regs_run_tcl.append("power -gate_level rtl_on mda")  # also registers in arrays
                 find_regs_run_tcl.append("power {dut}".format(dut=tb_prefix))
                 find_regs_run_tcl.append("config endofsim noexit")
                 if saif_mode == "time":

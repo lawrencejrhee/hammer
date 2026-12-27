@@ -308,6 +308,8 @@ class xcelium(HammerSimTool, CadenceTool):
     saif_opts: Dict[str, Any] = self.extract_saif_opts()
     sim_opts  = self.extract_sim_opts()[1]
     prefix = sim_opts["tb_name"] + '.' + sim_opts["tb_dut"]
+    if not self.level.is_gatelevel() and self.get_setting("power.inputs.activity_from") == "rtl":
+      prefix += " -internal -memories"  # also registers, and those in arrays
 
     saif_args = ""
 
