@@ -221,9 +221,17 @@ class Conformal(HammerFormalTool, CadenceTool):
         # A memory model of the test bench among the sources may be larger than Conformal accepts.
         append("set_rule_handling RTL17 -warning")
         golden_files = list(map(lambda name: os.path.join(os.getcwd(), name), self.reference_files))
-        append(f"read_design {' '.join(golden_files)} {self.language} -golden")
+        # Both sides are read alike: they may both be RTL.
+        for folder in self.get_setting("synthesis.inputs.include_dirs", []):
+            append(f"add_search_path {os.path.join(os.getcwd(), folder)} -design -both")
+        defines = list(self.get_setting("synthesis.inputs.defines", []))
+        if not any(define.split("=")[0] == "SYNTHESIS" for define in defines):
+            # Synthesis tools define this macro by themselves.
+            defines.append("SYNTHESIS")
+        options = " ".join([f"-define {define}" for define in defines] + [self.language])
+        append(f"read_design {' '.join(golden_files)} {options} -golden")
         revised_files = list(map(lambda name: os.path.join(os.getcwd(), name), self.input_files))
-        append(f"read_design {' '.join(revised_files)} {self.language} -revised")
+        append(f"read_design {' '.join(revised_files)} {options} -revised")
 
         # Set top module
         append(f"set_root_module {self.top_module} -both")

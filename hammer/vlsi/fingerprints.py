@@ -1068,6 +1068,7 @@ _READERS: Tuple[Reader, ...] = (
     Reader("synthesis", ("genus", "innovus_plus"), (ILM_OUTPUT_KEY,)),
     Reader("par", ("innovus", "mockpar", "openroad"), (ILM_OUTPUT_KEY,)),
     Reader("timing", ("tempus",), (ILM_OUTPUT_KEY,)),
+    Reader("formal", ("conformal",), ("synthesis.inputs.defines", "synthesis.inputs.include_dirs")),
 )
 
 _DIR_INPUTS: Tuple[DirInput, ...] = (
