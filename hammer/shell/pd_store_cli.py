@@ -63,7 +63,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from hammer.config import HammerJSONEncoder
-from hammer.vlsi import pd_store
+from hammer.vlsi import last_run, pd_store
 
 
 def _cmd_init(_args: argparse.Namespace) -> int:
@@ -197,7 +197,13 @@ def _cmd_stage_pull(args: argparse.Namespace) -> int:
             )
             return 2
     rundir.parent.mkdir(parents=True, exist_ok=True)
+    note = last_run.note_inside(args.rundir, args.stage)
+    noted = note.exists()
     pd_store.untar_to_directory(data, rundir.parent, as_name=rundir.name)
+    last_run.forget(args.master or "master_database.json", args.stage)
+    if noted:
+        # By another record than that one the folder would still hold its last run.
+        note.write_text("{}")
     print(f"sha256={sha} stage={stored_stage} extracted to {rundir}")
     return 0
 

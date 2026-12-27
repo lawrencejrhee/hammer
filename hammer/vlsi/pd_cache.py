@@ -921,16 +921,16 @@ def _pending_path(rundir: str) -> Path:
 
 
 def _rundir_state(rundir: str) -> str:
-    """A digest of each file's path, size and mtime in the rundir, but the output and config files every run rewrites
-    after the store."""
+    """A digest of each file's path, size and mtime in the rundir, but the output and config files and the note that
+    every run rewrites after the store."""
     root = Path(rundir)
     digest = hashlib.sha256()
     for top, dirs, files in os.walk(root):
         dirs.sort()
         for name in sorted(files):
             path = Path(top) / name
-            if top == str(root) and re.fullmatch(
-                    r"[\w.-]+-output(\.json|-full\.json|-history\.yml)|full_config\.json|module_config\.json", name):
+            if top == str(root) and (pd_store.is_run_note(name) or re.fullmatch(
+                    r"[\w.-]+-output(\.json|-full\.json|-history\.yml)|full_config\.json|module_config\.json", name)):
                 continue
             try:
                 st = path.lstat()

@@ -1,7 +1,8 @@
 """
-A note of each stage's last run, kept beside the stage's record: its run folder, the result files it left there, and
-the content of the text files that its scripts name. While all of that holds, the stage is skipped or a failed run
-goes on.
+A note of each stage's last run, kept beside the stage's record: its run folder, the result files it left there, the
+digest of its settings, and the content of the text files that its scripts name. While all of that holds, the stage is
+skipped or a failed run goes on. The run folder holds the last two and whether the run has finished as well, so an old
+copy of it is not taken for the last run.
 """
 from __future__ import annotations
 
@@ -13,7 +14,10 @@ import os
 import re
 import stat
 import tempfile
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
+
+from hammer.config import forget_settings_digest
 
 from . import fingerprints
 
@@ -274,6 +278,30 @@ def files_read(obj_dir: str, work_dir: str) -> List[str]:
     return sorted(filter(os.path.isfile, found))
 
 
+def _inputs(note: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: note.get(key) for key in ("finished", "settings", "read")}
+
+
+def _note_path(record: str, prefix: str) -> str:
+    folder, name = os.path.split(record)
+    return os.path.join(folder, f".{os.path.splitext(name)[0]}.{prefix}-last-run.json")
+
+
+def note_inside(run_dir: str, stage_tag: str) -> Path:
+    """The file in which a run folder says which run it holds."""
+    return Path(run_dir, f".{'syn' if stage_tag == 'synthesis' else stage_tag}-last-run.json")
+
+
+def forget(record: str, stage_tag: str) -> None:
+    """Let the settings in the record alone decide whether a stage runs, as another result took the place of its last
+    run."""
+    prefix = "syn" if stage_tag == "synthesis" else stage_tag
+    with contextlib.suppress(OSError):
+        os.unlink(_note_path(record, prefix))
+    with contextlib.suppress(OSError):
+        forget_settings_digest(Path(record), prefix)
+
+
 class LastRun:
     """
     The note of one stage, and the watch over its coming run that writes the note anew. The files in fingerprinted
@@ -296,8 +324,9 @@ class LastRun:
         self._environ = dict(os.environ)
         self._all_roots = fingerprints.path_roots(driver)
         self._roots = [r for r in self._all_roots if r[1] in ("<OBJ_DIR>", _WORK_DIR)]
-        folder, name = os.path.split(record)
-        self._path = os.path.join(folder, f".{os.path.splitext(name)[0]}.{prefix}-last-run.json")
+        self._path = _note_path(record, prefix)
+        self._note_inside = os.path.join(self._run_dir, f".{prefix}-last-run.json")
+        self._settings = driver.database.settings_digests
         inside = self._real_run_dir.startswith(self._obj_dir + os.sep)
         self._folder = os.path.relpath(self._real_run_dir, self._obj_dir) if inside else self._real_run_dir
         self._last_folder, notes, self._forced = self._load()
@@ -353,9 +382,10 @@ class LastRun:
             read = {**earlier, **read}
         else:
             read = {**read, **earlier}
-        notes[self._folder] = {"finished": finished, "ended": self._ended, "read": read, "made": sorted(self._made),
-                               "results": self._earlier_results if results is None else results}
-        self._write(self._path, {"last": self._folder, "runs": notes, "forced": self._forced})
+        note = {"finished": finished, "ended": self._ended, "settings": self._settings[0], "read": read,
+                "made": sorted(self._made), "results": self._earlier_results if results is None else results}
+        self._write(self._note_inside, _inputs(note))
+        self._write(self._path, {"last": self._folder, "runs": {**notes, self._folder: note}, "forced": self._forced})
 
     def _name(self, path: str) -> str:
         """path as noted: from the build folder if it lies there or in a working folder around that, and from another
@@ -405,6 +435,14 @@ class LastRun:
                 return f"{name if _NOTED_VALUE.fullmatch(name) else path} {what} since the {run} {self._prefix} run"
         return None
 
+    def _holds_another_run(self) -> bool:
+        """Whether the run folder is not the one that its note is about, as when an old copy of it was put back."""
+        try:
+            with open(self._note_inside) as f:
+                return bool(self._note) and json.load(f) != _inputs(self._note)
+        except (OSError, ValueError):
+            return False
+
     def reason_to_run(self) -> Optional[str]:
         """Why the stage has to run although its settings are unchanged, or None, also without any note."""
         if not self._last_folder:
@@ -413,6 +451,10 @@ class LastRun:
             return f"{self._prefix} is unchanged, but its last run was in {self._find(self._last_folder)}"
         if not self._note.get("finished"):
             return f"{self._prefix} is unchanged, but its last run did not finish"
+        if self._note.get("settings") not in self._settings:
+            return f"{self._prefix} is unchanged by its record, but its last run had other settings"
+        if self._holds_another_run():
+            return f"{self._prefix} is unchanged, but {self._run_dir} holds another run than the last one"
         change = self._change(self._note)
         if change is not None:
             return change
@@ -427,6 +469,8 @@ class LastRun:
         from hammer.vlsi import substep_resume
         self._wants_new_results = True
         change = self._change(self._note)
+        if change is None and self._holds_another_run():
+            change = f"{self._run_dir} holds another run than the last one"
         if change is None:
             return
         if not self._note["finished"] and substep_resume.is_enabled(self._driver):

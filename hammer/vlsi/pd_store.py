@@ -2820,14 +2820,20 @@ def list_design_shares() -> List[Dict[str, Any]]:
     return [dict(zip(keys, row)) for row in rows]
 
 
+def is_run_note(name: str) -> bool:
+    """Whether a file of this name is what last_run notes in a run folder about the run that made it."""
+    return re.fullmatch(r"\.\w+-last-run\.json", os.path.basename(name)) is not None
+
+
 def tar_directory(path: Path, arcname: Optional[str] = None) -> bytes:
-    """gzip-compressed tar of ``path``. ``arcname`` controls the root entry."""
+    """gzip-compressed tar of ``path`` without its run note. ``arcname`` controls the root entry."""
     path = Path(path)
     if not path.is_dir():
         raise FileNotFoundError(f"Not a directory: {path}")
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        tar.add(str(path), arcname=arcname or path.name, recursive=True)
+        tar.add(str(path), arcname=arcname or path.name, recursive=True,
+                filter=lambda member: None if is_run_note(member.name) else member)
     return buf.getvalue()
 
 

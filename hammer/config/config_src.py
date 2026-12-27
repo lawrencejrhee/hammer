@@ -947,6 +947,15 @@ def write_record(record: Path, contents: str) -> None:
             tmp.unlink()
 
 
+def forget_settings_digest(record: Path, stage: str) -> None:
+    """Take out of the record what tells the settings of a stage's last run from other ones."""
+    with record_lock(record):
+        contents = json.loads(record.read_text())
+        if contents.pop(stage + ".needsToRerun.settings", None) is not None:
+            write_record(record, json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4,
+                                            separators=(',', ': ')))
+
+
 class HammerDatabase:
     """
     Define a database which is composed of a set of overridable configs.
@@ -989,6 +998,8 @@ class HammerDatabase:
         self.stageGraph = StageGraph()
 
         self._pending_master_db: Optional[Tuple[Path, str, str, str]] = None
+        # The digests of the settings that the stage checked last has now and had in its last run by the record.
+        self.settings_digests: Tuple[Optional[str], Optional[str]] = (None, None)
 
         self._hammer_dir: Optional[str] = None
 
@@ -1383,6 +1394,7 @@ class HammerDatabase:
 
         rerun_mark = stage + ".needsToRerun"
         settings_digest = self._settings_digest(self.stageGraph.stageDict[stage].tag, new_db_contents)
+        self.settings_digests = settings_digest, (master_db_contents or {}).get(rerun_mark + ".settings")
         # The record keeps one value per setting, which another stage may have been given since this one ran.
         if not force and master_db_contents and master_db_contents.get(rerun_mark) in (False, OTHER_SETTINGS) \
                 and master_db_contents.get(rerun_mark + ".settings") == settings_digest:

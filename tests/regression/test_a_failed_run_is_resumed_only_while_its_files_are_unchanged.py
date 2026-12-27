@@ -257,6 +257,21 @@ def test_an_edit_clears_the_checkpoints_also_while_no_failed_run_is_resumed(flow
     assert flow.found_design
 
 
+@pytest.mark.parametrize("last", ["failed", "good"])
+def test_an_old_copy_of_a_failed_run_does_not_go_on(flow, last) -> None:
+    flow.does = FAILS
+    flow.go(code=1)
+    old = shutil.copytree(flow.folder, flow.root / "old", symlinks=True)
+    flow.write("floor.tcl", "# two\n")
+    flow.does = RESULTS if last == "good" else FAILS
+    assert flow.go(code=int(last == "failed")) == ["step1", "step2"]
+    shutil.rmtree(flow.folder)
+    old.rename(flow.folder)
+    flow.does = RESULTS
+    assert flow.go() == ["step1", "step2"]
+    assert flow.go() == []
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs a second process to kill")
 def test_a_run_goes_on_after_hammer_was_killed_while_the_program_wrote_its_reports(flow) -> None:
     flow.last_part += "if {[file exists ../../made.tcl]} {source ../../made.tcl}\n"
