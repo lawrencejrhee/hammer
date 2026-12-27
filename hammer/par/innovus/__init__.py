@@ -2162,11 +2162,19 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         # Create open_chip script pointing to latest (symlinked to post_<last ran step>).
         # open_chip.tcl is always plain TCL — never route through self.output/self.append
         # as it will get Python-converted when use_python=True.
-        open_chip_tcl_lines = [
-            "set_db design_process_node {}".format(self.get_setting("vlsi.core.node")),
-            "set_multi_cpu_usage -local_cpu {}".format(self.get_setting("vlsi.core.max_threads")),
-            "read_db latest",
-        ]
+        if self.use_python:
+            open_chip_tcl_lines = [
+                "set_db design_process_node {}".format(self.get_setting("vlsi.core.node")),
+                "set_multi_cpu_usage -local_cpu {}".format(self.get_setting("vlsi.core.max_threads")),
+            ]
+        else:
+            # The persistent hooks apply to the opened chip too.
+            script = list(self.output)
+            self.output.clear()
+            assert super().do_pre_steps(self.first_step)
+            open_chip_tcl_lines = list(self.output)
+            self.output[:] = script
+        open_chip_tcl_lines.append("read_db latest")
         if self.ran_write_design:
             # Because implementation is done, enable report_timing -early/late and SDF writing
             # without recalculating timing graph for each analysis view
