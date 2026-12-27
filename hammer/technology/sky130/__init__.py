@@ -218,7 +218,10 @@ class SKY130Tech(HammerTechnology):
                     name=[
                         "sky130_fd_sc_hd__dlclkp_1",
                         "sky130_fd_sc_hd__dlclkp_2",
-                        "sky130_fd_sc_hd__dlclkp_4"
+                        "sky130_fd_sc_hd__dlclkp_4",
+                        "sky130_fd_sc_hd__sdlclkp_1",
+                        "sky130_fd_sc_hd__sdlclkp_2",
+                        "sky130_fd_sc_hd__sdlclkp_4"
                     ]
                 )
             ]
@@ -362,11 +365,7 @@ class SKY130Tech(HammerTechnology):
                     ]
                 ),
                 
-                SpecialCell(
-                    cell_type=CellType("ctsgate"), name=[
-                        "ICGX1"
-                    ]
-                ),
+                # ICGX1 is left out: its latch is open while the clock is high, so it adds and cuts clock pulses.
                 
             ]
             
@@ -1474,17 +1473,10 @@ class SKY130Tech(HammerTechnology):
     def get_tech_power_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {}
 
-        def enable_scl_clk_gating_cell_hook(ht: HammerTool) -> bool:
-            ht.append(
-                "set_db [get_db lib_cells -if {.base_name == ICGX1}] .avoid false"
-            )
-            return True
-
-        # The clock gating cell is set to don't touch/use in the cadence pdk (as of v0.0.3), work around that
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
             hooks["joules"] = [
                 HammerTool.make_pre_insertion_hook(
-                    "synthesize_design", enable_scl_clk_gating_cell_hook
+                    "synthesize_design", scl_no_clock_gates_hook
                 )
             ]
 
@@ -1492,14 +1484,6 @@ class SKY130Tech(HammerTechnology):
 
     def get_tech_syn_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {}
-
-        def enable_scl_clk_gating_cell_hook(ht: HammerTool) -> bool:
-            ht.append("set_db [get_db lib_cells *ICGX1*] .avoid false")
-            ht.append("set_db [get_db lib_cells *ICGX1*] .preserve false")
-            # only where clock gating is wanted: clock_gating_mode "empty" disables inference
-            if ht.get_setting("synthesis.clock_gating_mode") == "auto":
-                ht.append("set_db / .lp_insert_clock_gating true")
-            return True
 
         def scl_no_functional_scan_flops_hook(ht: HammerTool) -> bool:
             # Without this, Genus folds load-enable muxes into the scan flops' scan mux
@@ -1509,11 +1493,10 @@ class SKY130Tech(HammerTechnology):
             ht.append("set_db / .use_scan_seqs_for_non_dft false")
             return True
 
-        # The clock gating cell is set to don't touch/use in the cadence pdk (as of v0.0.3), work around that
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
             hooks["genus"] = [
                 HammerTool.make_pre_insertion_hook(
-                    "syn_generic", enable_scl_clk_gating_cell_hook
+                    "syn_generic", scl_no_clock_gates_hook
                 ),
                 HammerTool.make_pre_insertion_hook(
                     "syn_generic", scl_no_functional_scan_flops_hook
@@ -1746,6 +1729,12 @@ set_db route_design_detail_use_multi_cut_via_effort high"""
 
 # various Innovus database settings
 # Innovus Stylus Common UI Text Command Reference 23.17
+def scl_no_clock_gates_hook(ht: HammerTool) -> bool:
+    # Genus and Joules stop when they are to insert clock gates and the library has none that they may use.
+    ht.append("set_db / .lp_insert_clock_gating false")
+    return True
+
+
 def sky130_innovus_settings(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerPlaceAndRouteTool), "Innovus settings only for par"
     assert isinstance(ht, TCLTool), "innovus settings can only run on TCL tools"
