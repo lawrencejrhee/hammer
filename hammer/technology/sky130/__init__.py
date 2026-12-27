@@ -1593,11 +1593,17 @@ class SKY130Tech(HammerTechnology):
                     "generate_lvs_run_file", sram22_lvs_recognize_gates_all
                 )
             )
+        pegasus_hooks.append(
+            HammerTool.make_post_insertion_hook(
+                "generate_lvs_ctl_file", pegasus_lvs_blackbox_used_io_cells
+            )
+        )
         blackbox_srams = self.get_setting("technology.sky130.lvs_blackbox_srams")
         if blackbox_srams or self.get_setting("technology.sky130.lvs_blackbox_io_cells"):
             pegasus_hooks.append(
                 HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_blackbox
+                    "generate_lvs_ctl_file",
+                    pegasus_lvs_blackbox if blackbox_srams else pegasus_lvs_blackbox_io_cells
                 )
             )
         if blackbox_srams:
@@ -2044,6 +2050,21 @@ def calibre_lvs_blackbox_srams(ht: HammerTool) -> bool:
         f.write(lvs_box)
     return True
 
+def _keep_only_ports(ht: HammerTool, contents: str, files: str, cells: str, copy_name: str) -> str:
+    """Let the LVS control file read only the ports of the cells instead of the netlists with these file names."""
+    include = rf'schematic_path "([^"]*/(?:{files})\.[^/"]*)" spice;\n'
+    ports = {}  # type: Dict[str, str]
+    for netlist in map(Path, re.findall(include, contents)):
+        text = netlist.read_text(errors="replace") if netlist.is_file() else ""
+        for header, cell in re.findall(rf"^(\.subckt\s+({cells})\b.*(?:\n\+.*)*)", text, re.IGNORECASE | re.MULTILINE):
+            ports.setdefault(cell, header)
+    contents = re.sub(include, "", contents)
+    if ports:
+        copy = Path(ht.run_dir) / copy_name
+        copy.write_text("".join(f"{header}\n.ends\n" for header in ports.values()))
+        contents += f'\nschematic_path "{copy}" spice;'
+    return contents
+
 def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Blackbox and filter SRAMs only in LVS"
     lvs_box = ''
@@ -2051,21 +2072,50 @@ def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
         lvs_box += f"\nlvs_black_box {name} -gray"
     run_file = ht.lvs_ctl_file  # type: ignore
     with open(run_file, "r+") as f:
-        # Remove SRAM SPICE file includes.
-        pattern = r'schematic_path.*/({}|sram22)\.[^/"]*" spice;\n'.format('|'.join(SKY130Tech.sky130_sram_names()))
-        matcher = re.compile(pattern)
-        contents = f.read()
-        fixed_contents = matcher.sub("", contents) + lvs_box
+        names = "|".join(SKY130Tech.sky130_sram_names())
+        fixed_contents = _keep_only_ports(ht, f.read(), f"{names}|sram22", names, "sram_ports.spice") + lvs_box
         f.seek(0)
         f.write(fixed_contents)
         f.truncate()
     return True
 
+def _names_a_cell(netlists: List[str], *prefixes: str) -> bool:
+    for netlist in filter(os.path.isfile, netlists):
+        with open(netlist, errors="replace") as f:
+            if any(prefix in line for line in f for prefix in prefixes):
+                return True
+    return False
+
+def _has_lvs_box(ht: HammerTool, cell: str) -> bool:
+    """Whether the LVS control file already boxes a cell whose name begins like this."""
+    with open(ht.lvs_ctl_file) as f:  # type: ignore
+        return re.search(rf"^\s*lvs_black_box\s+{cell}", f.read(), re.MULTILINE) is not None
+
+def pegasus_lvs_blackbox_used_io_cells(ht: HammerTool) -> bool:
+    """Compare only the ports of the IO cells in designs that have some, unless a setting decides it."""
+    assert isinstance(ht, HammerLVSTool), "Blackbox IO cells only in LVS"
+    if ht.get_setting("technology.sky130.lvs_blackbox_srams"):
+        return True
+    if not _has_lvs_box(ht, "sram22_") and _names_a_cell(ht.schematic_files, "sram22_"):
+        ht.logger.warning("Pegasus LVS compares the contents of the SRAMs: "
+                          "set technology.sky130.lvs_blackbox_srams to true to compare only their ports")
+    if ht.get_setting("technology.sky130.lvs_blackbox_io_cells") is None and \
+            not _has_lvs_box(ht, "sky130_[ef][fd]_io__") and \
+            _names_a_cell(ht.schematic_files, "sky130_ef_io__", "sky130_fd_io__"):
+        return pegasus_lvs_blackbox_io_cells(ht)
+    return True
+
 def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
+    """Compare only the ports of the SRAMs and of the IO cells."""
+    return (_has_lvs_box(ht, "sram22_") or pegasus_lvs_blackbox_srams(ht)) and pegasus_lvs_blackbox_io_cells(ht)
+
+def pegasus_lvs_blackbox_io_cells(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Blackbox IO cells only in LVS"
     if ht.get_setting("technology.sky130.lvs_blackbox_io_cells") is False:
         return True
-    ht.logger.info("Pegasus LVS compares the IO cells by name only: "
+    if _has_lvs_box(ht, r"sky130_ef_io__\* -black"):
+        return True
+    ht.logger.info("Pegasus LVS compares only the ports of the IO cells: "
                    "set technology.sky130.lvs_blackbox_io_cells to false to compare them fully")
     lvs_box = ""
     run_file = ht.lvs_ctl_file  # type: ignore
@@ -2082,9 +2132,16 @@ def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
     lvs_box += f"\nlvs_black_box sky130_ef_io__vddio_hvc_clamped_pad -black"
     lvs_box += f"\nlvs_discard_pins yes"
     lvs_box += f"\nlvs_report_max -all"
+    # Pegasus takes the ports of a box from these layers, which the older Cadence deck does not say itself.
+    decks = [Path(deck.path) for deck in ht.get_lvs_decks()]
+    rules = "\n".join(deck.read_text(errors="replace") for deck in decks if deck.is_file())
+    if not re.search(r"^\s*lvs_black_box_port\b", rules, re.MULTILINE):
+        for metal in re.findall(r"^\s*layer_def\s+(li1|met[1-5])_in\b", rules, re.MULTILINE):
+            lvs_box += f"\nlvs_black_box_port {metal}_in {metal}_label {metal}"
 
     with open(run_file, "r+") as f:
-        fixed_contents = f.read()
+        fixed_contents = _keep_only_ports(
+            ht, f.read(), r"sky130_[ef][fd]_io[^/\"]*", r"sky130_[ef][fd]_io__\w+", "io_cell_ports.spice")
 
         # Replace lvs_power_name and lvs_ground_name lines
         fixed_contents = re.sub(

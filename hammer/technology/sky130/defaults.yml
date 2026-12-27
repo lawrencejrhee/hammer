@@ -59,7 +59,9 @@ technology.sky130:
 
   drc_blackbox_srams: false
   lvs_blackbox_srams: false
-  lvs_blackbox_io_cells: null # true: Pegasus LVS compares the IO cells by name only; null follows lvs_blackbox_srams
+  # true: Pegasus LVS compares only the ports of the IO cells
+  # null: only when the design has IO cells or its SRAMs are boxed
+  lvs_blackbox_io_cells: null
 
   io_file: "extra/efabless_template.io"  # IO ring - take this template and modify for your own use
   io_file_meta: prependlocal
