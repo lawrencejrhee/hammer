@@ -30,7 +30,7 @@ def _skips(stage: str, master: Path, **changes) -> bool:
 
 def _marks(master: Path) -> dict:
     record = json.loads(master.read_text())
-    return {stage: record.get(f"{stage}.needsToRerun") for stage in STAGES}
+    return {stage: bool(record.get(f"{stage}.needsToRerun")) for stage in STAGES}
 
 
 @pytest.fixture

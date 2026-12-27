@@ -7,6 +7,7 @@
 # pylint: disable=invalid-name
 import contextlib
 import errno
+import hashlib
 import importlib.resources
 import json
 import numbers
@@ -889,6 +890,10 @@ def run_control_keys(db: Mapping[str, Any]) -> FrozenSet[str]:
     return RUN_CONTROL_KEYS | submit | named
 
 
+# The needsToRerun mark of a stage that has to run only if its settings are not those of its last run.
+OTHER_SETTINGS = "other settings"
+
+
 def dependency_record(obj_dir: str, block: Optional[str] = None) -> str:
     """The file that keeps what the stages last ran with: one per design, or one per block of a hierarchical design."""
     return os.path.join(obj_dir, f"master_database-{block}.json" if block else "master_database.json")
@@ -1327,6 +1332,14 @@ class HammerDatabase:
         else:
             return obj
 
+    def _settings_digest(self, tag: str, settings: Dict[str, Any]) -> str:
+        """What tells the settings that count for a stage with this tag from other ones."""
+        left_out = run_control_keys(settings) | {"vlsi.hammer_dir"}
+        own = {k: v for k, v in settings.items()
+               if k not in left_out and not k.startswith((tag + ".outputs", "vlsi.builtins."))
+               and (k.startswith(tag + ".") or not k.startswith(self.stageGraph.stagePrefixes))}
+        return hashlib.sha256(json.dumps(own, sort_keys=True).encode()).hexdigest()
+
     def stage_change_check(self, stage: str, filename: str = "master_database.json", force: bool = False,
                            config_json: Optional[str] = None) -> bool:
         """
@@ -1367,6 +1380,15 @@ class HammerDatabase:
                                 | run_control_keys(master_db_contents or {})
                                 | {k for db in (new_db_contents, master_db_contents or {}) for k in db
                                    if k.startswith("vlsi.builtins.")})
+
+        rerun_mark = stage + ".needsToRerun"
+        settings_digest = self._settings_digest(self.stageGraph.stageDict[stage].tag, new_db_contents)
+        # The record keeps one value per setting, which another stage may have been given since this one ran.
+        if not force and master_db_contents and master_db_contents.get(rerun_mark) in (False, OTHER_SETTINGS) \
+                and master_db_contents.get(rerun_mark + ".settings") == settings_digest:
+            self._pending_master_db = None
+            print(f"Database unchanged, can skip {stage}")
+            return False
 
         def curStageCheck(tag:str, stage:str):
             keyChangeFlag = False
@@ -1410,7 +1432,7 @@ class HammerDatabase:
                 if setting in _MASTER_DB_SKIP_KEYS:
                     continue
                 if ".needsToRerun" in setting:    
-                    if setting.startswith(stage) and value:
+                    if setting == stage + ".needsToRerun" and value:
                         keyChangeFlag = True
                         print("DEBUG DEPENDENCY CHECK. NEEDS TO RERUN WAS TRUE")
                         # affectedSettings.append((setting,None,value))
@@ -1434,8 +1456,11 @@ class HammerDatabase:
                             affectedStages.add(stageNode.name)
             return keyChangeFlag # ,affectedSettings
 
+        later_stages = set()
+
         def propagateChangeFlag(propStage:str):
             affectedStages.add(propStage)
+            later_stages.add(propStage)
             for laterStage in self.stageGraph.stageDict[propStage].next:
                 propagateChangeFlag(laterStage.name)
 
@@ -1461,7 +1486,9 @@ class HammerDatabase:
             for affectedStage in affectedStages:
                 if affectedStage != stage:
                     print("setting NeedsToReRun True for " + str(affectedStage))
-                    master_db_contents[affectedStage + ".needsToRerun"] = True
+                    earlier_mark = master_db_contents.get(affectedStage + ".needsToRerun")
+                    master_db_contents[affectedStage + ".needsToRerun"] = \
+                        affectedStage in later_stages or earlier_mark or OTHER_SETTINGS
                 else:
                     print("setting NeedsToReRun False for " + str(affectedStage))
                     master_db_contents[affectedStage + ".needsToRerun"] = False
@@ -1469,6 +1496,7 @@ class HammerDatabase:
                 print(f"Database changed, stages affected are {affectedStages}")
             else:
                 print(f"Forced rerun of {stage}, stages affected are {affectedStages}")
+            master_db_contents[rerun_mark + ".settings"] = settings_digest
             if self._hammer_dir is not None:
                 master_db_contents["vlsi.hammer_dir"] = self._hammer_dir
             master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))

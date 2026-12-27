@@ -1848,7 +1848,7 @@ def _stage_relevant_keys(master_db: Dict[str, Any], stage_tag: str) -> Dict[str,
     out: Dict[str, Any] = {}
     control = run_control_keys(master_db)
     for k, v in master_db.items():
-        if k.endswith(".needsToRerun") or k in control:
+        if ".needsToRerun" in k or k in control:
             continue
         if k.startswith(own_prefix):
             if not k.startswith(output_prefix):
