@@ -811,6 +811,18 @@ def reader_lines(db: Dict[str, Any], stage_tag: Optional[str] = None, roots: Roo
     return {stage: sorted(lines) for stage, lines in found.items()}
 
 
+def other_stage_key_lines(db: Dict[str, Any], names: Iterable[str], stage_tag: str, roots: Roots = (),
+                          memo: Optional[Dict[str, str]] = None, own_rundir: Optional[str] = None) -> List[str]:
+    """Lines for the set keys among names that another stage owns, and for the files their values name, under the
+    rules of the stage's own keys."""
+    control = run_control_keys(db)
+    keys = [k for k in names if k in db and owner(k) not in (GLOBAL_SCOPE, stage_tag)
+            and not skip_key(k) and k not in control]
+    files = _config_entries({f"{stage_tag}.{k}": db[k] for k in keys}, roots, stage_tag,
+                            _string_list(db.get(RTL_KEY)), {} if memo is None else memo, own_rundir, False)
+    return sorted({_key_line(k, db, roots) for k in keys} | {line for _, line in files})
+
+
 def _sky130_lvs_primitives(func: Callable[..., Any], setting: Callable[[str], Any]) -> List[str]:
     """The primitive spice files pegasus_lvs_add_130a_primitives adds to the Pegasus LVS control file."""
     tech_class = sys.modules[func.__module__].SKY130Tech

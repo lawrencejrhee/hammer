@@ -1096,6 +1096,24 @@ def _literal_lines(analysis: _HookAnalysis, kept: Set[_HookUnit], roots: Roots, 
     return ["file|" + _literal_line(p, roots) for p in sorted(paths) if os.path.realpath(p) not in config_files]
 
 
+def _other_stage_lines(driver: Any, cli: Any, stage: str, analysis: _HookAnalysis, kept: Set[_HookUnit]) -> List[str]:
+    """Lines for the settings of other stages that kept code outside the hammer package names as strings."""
+    from hammer.vlsi import fingerprints
+    names: Set[str] = set()
+    for mod in analysis.mods:
+        if mod.path.startswith(_HAMMER + os.sep):
+            continue
+        for node in [u.node for u in kept if u.mod is mod] + mod.loose:
+            names.update(x.value for x in ast.walk(node) if isinstance(x, ast.Constant) and isinstance(x.value, str)
+                         and fingerprints.owner(x.value) not in (fingerprints.GLOBAL_SCOPE, stage))
+    database = getattr(driver, "database", None)
+    if not names or database is None:
+        return []
+    return fingerprints.other_stage_key_lines(
+        json.loads(database.get_database_json()), names, stage, path_roots(driver), fingerprints.action_memo(driver),
+        fingerprints._own_rundir(driver, cli, stage))
+
+
 def _canon(value: Any, roots: Roots, depth: int = 0) -> Any:
     """A process-independent stand-in for a value: sets and dicts sorted, paths tokenized."""
     if depth > 32:
@@ -1332,6 +1350,7 @@ def hooks_lines(driver: Any, cli: Any, stage_tag: str, tech_hooks: Optional[Iter
                 extra.add(head.rsplit(".", 1)[-1])
     analysis = _HookAnalysis(mods, _base_names())
     kept = analysis.kept(stage, extra)
+    lines.extend(_other_stage_lines(driver, cli, stage, analysis, kept))
     roots = path_roots(driver) if driver is not None else []
     lines.extend(analysis.module_lines(kept))
     lines.extend(_literal_lines(analysis, kept, roots, _config_files(driver)))

@@ -71,6 +71,7 @@ class StageGraph():
                      self.formal_par, self.timing_par, self.drc, self.lvs]
                      
         self.stageTagTuple = ("synthesis", "sim", "par", "drc", "lvs", "power", "pcb", "formal", "timing")
+        self.stagePrefixes = tuple(tag + "." for tag in self.stageTagTuple)
 
         self.stageDict = {stage.name : stage for stage in self.stageList}
 
@@ -870,10 +871,15 @@ RUN_CONTROL_KEYS = frozenset({
 }) | frozenset(f"vlsi.core.stage_configs.{stage}" for stage in STAGE_CONFIG_STAGES)
 
 
+# The namespaces whose submit.* settings a tool, or a default for all tools, takes its submit command from.
+SUBMIT_NAMESPACES = frozenset(StageGraph().stageTagTuple) | {"sram_generator", "vlsi"}
+
+
 def run_control_keys(db: Mapping[str, Any]) -> FrozenSet[str]:
-    """RUN_CONTROL_KEYS, every <namespace>.submit.* key, and the keys a <namespace>.submit.settings names, found by
-    their equal non-empty list value since a resolved config keeps no crossref names."""
-    submit = {k for k in db if len(k.split(".")) > 2 and k.split(".")[1] == "submit"}
+    """RUN_CONTROL_KEYS, every submit.* key of SUBMIT_NAMESPACES, and the keys a <namespace>.submit.settings names,
+    found by their equal non-empty list value since a resolved config keeps no crossref names."""
+    submit = {k for k in db if len(k.split(".")) > 2 and k.split(".")[1] == "submit"
+              and k.split(".")[0] in SUBMIT_NAMESPACES}
     settings = [db[k] for k in submit if k.endswith(".submit.settings") and isinstance(db[k], list) and db[k]]
     named = {k for k, v in db.items() if isinstance(v, list) and v and v in settings}
     return RUN_CONTROL_KEYS | submit | named
@@ -1332,7 +1338,7 @@ class HammerDatabase:
                         for stageNode in self.stageGraph.stageList:
                             if stageNode.tag == tag:
                                 affectedStages.add(stageNode.name)
-                elif(not setting.startswith(self.stageGraph.stageTagTuple)):
+                elif(not setting.startswith(self.stageGraph.stagePrefixes)):
                     if(setting not in master_db_contents):
                         keyChangeFlag = True
                         print(str(setting) + " DEBUG DEPENDENCY CHECK. OLD VALUE DOES NOT EXIST. NEW VALUE: " + str(value))
@@ -1365,7 +1371,7 @@ class HammerDatabase:
                         for stageNode in self.stageGraph.stageList:
                             if stageNode.tag == tag:
                                 affectedStages.add(stageNode.name)
-                elif((not setting.startswith(self.stageGraph.stageTagTuple)) and (setting not in new_db_contents)):
+                elif((not setting.startswith(self.stageGraph.stagePrefixes)) and (setting not in new_db_contents)):
                     if master_db_contents[setting] != None:
                         keyChangeFlag = True
                         print(str(setting) + " DEBUG DEPENDENCY CHECK. OLD VALUE: " + str(master_db_contents[setting]) + ". NEW VALUE DOES NOT EXIST")

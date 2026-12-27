@@ -1842,7 +1842,7 @@ def list_artifacts(limit: int = 20) -> List[Tuple[Any, ...]]:
 
 
 def _stage_relevant_keys(master_db: Dict[str, Any], stage_tag: str) -> Dict[str, Any]:
-    from hammer.vlsi.fingerprints import OWNED_STAGE_TAGS
+    from hammer.vlsi.fingerprints import GLOBAL_SCOPE, owner
     own_prefix = stage_tag + "."
     output_prefix = stage_tag + ".outputs"
     out: Dict[str, Any] = {}
@@ -1853,7 +1853,7 @@ def _stage_relevant_keys(master_db: Dict[str, Any], stage_tag: str) -> Dict[str,
         if k.startswith(own_prefix):
             if not k.startswith(output_prefix):
                 out[k] = v
-        elif not k.startswith(OWNED_STAGE_TAGS):
+        elif owner(k) == GLOBAL_SCOPE:
             out[k] = v
     return out
 
