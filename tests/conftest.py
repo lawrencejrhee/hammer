@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from hammer.logging import HammerVLSILogging
+from hammer.logging import HammerVLSIFileLogger, HammerVLSILogging
 from hammer.vlsi import rtl_check
 
 # The CLI driver checks that hammer-shell-test is on PATH.  Running
@@ -17,10 +17,19 @@ if _BIN not in os.environ.get("PATH", "").split(os.pathsep):
 
 
 @pytest.fixture(autouse=True)
-def _restore_logging_callbacks():
-    saved = list(HammerVLSILogging.callbacks)
+def _restore_logging_callbacks(monkeypatch):
+    """Also closes each driver's log file, because one process may not keep the files of all the tests open."""
+    saved, opened, init = list(HammerVLSILogging.callbacks), [], HammerVLSIFileLogger.__init__
+
+    def open_file(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        opened.append(self)
+
+    monkeypatch.setattr(HammerVLSIFileLogger, "__init__", open_file)
     yield
     HammerVLSILogging.callbacks = saved
+    for logger in opened:
+        logger.close()
 
 
 @pytest.fixture(autouse=True)
