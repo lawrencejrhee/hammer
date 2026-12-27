@@ -1625,6 +1625,13 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             else:
                 self.append("set_db add_fillers_cells \"{FILLER}\"".format(FILLER=" ".join(fill_cells)))
                 self.verbose_append("add_fillers")
+            if len(decaps) > 0 and len(self.get_decap_constraints()) == 0:
+                # Optimization after routing makes room by taking out, and later putting back, the cells named here.
+                every_cell = " ".join([str(c) for c in decaps[0].name] + fill_cells)
+                if self.use_python:
+                    self.py_append(f"db().add_fillers_cells = {every_cell!r}")
+                else:
+                    self.append(f'set_db add_fillers_cells "{every_cell}"')
         return True
 
 
