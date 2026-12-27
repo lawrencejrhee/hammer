@@ -1819,6 +1819,11 @@ set_db opt_hold_target_slack 0.10
 {_sky130_route_settings(ht)}
     """
     )
+    if ht.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
+        ht.append(f"""
+# The pins of these cells are on met1: a wire cannot get to those below a met2 strap
+set_db place_detail_preroute_as_obs {ht.get_stackup().get_metal("met2").index}
+        """)
     if ht.hierarchical_mode in {HierarchicalMode.Top, HierarchicalMode.Flat}:
         # Core and corner snapping are chip-level choices: the chipyard sky130
         # hammer-driver sets all three itself (set_die_snap_to_mfg_grid).
