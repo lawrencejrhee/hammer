@@ -152,9 +152,9 @@ class xcelium(HammerSimTool, CadenceTool):
     sim_opts_proc = sim_opts.copy()
     sim_opts_proc ["input_files"] =  "\n".join([input for input in abspath_input_files])
     sim_opts_proc ["tb_name"]   = "-top " + sim_opts_proc ["tb_name"]
-    sim_opts_proc ["timescale"] = "-timescale " + sim_opts_proc ["timescale"]
+    if sim_opts_proc ["timescale"] is not None: sim_opts_proc ["timescale"] = "-timescale " + sim_opts_proc ["timescale"]
     if sim_opts_proc ["defines"] is not None: sim_opts_proc ["defines"] = "\n".join(["-define " + define for define in sim_opts_proc ["defines"]]) 
-    if sim_opts_proc ["incdir"] is not None:  sim_opts_proc ["incdir"]  = "\n".join(["-incdir " + incdir for incdir in sim_opts_proc ["incdir"]]) 
+    if sim_opts_proc ["incdir"] is not None:  sim_opts_proc ["incdir"]  = "\n".join(["-incdir " + os.path.join(os.getcwd(), incdir) for incdir in sim_opts_proc ["incdir"]])
     if sim_opts_proc ["compiler_cc_opts"] is not None: sim_opts_proc ["compiler_cc_opts"] = "\n".join(["-Wcxx," + opt for opt in sim_opts_proc ["compiler_cc_opts"]]) 
     if sim_opts_proc ["compiler_ld_opts"] is not None: sim_opts_proc ["compiler_ld_opts"] = "\n".join(["-Wld," + opt for opt in sim_opts_proc ["compiler_ld_opts"]]) 
 
@@ -186,7 +186,12 @@ class xcelium(HammerSimTool, CadenceTool):
   def extract_saif_opts(self) -> Dict[str, str]:
 
     saif_opts = {}
-    saif_opts ["mode"] = self.get_setting(f"{self.sim_input_prefix}.saif.mode")
+    mode = self.get_setting(f"{self.sim_input_prefix}.saif.mode")
+    if mode not in (None, "none", "time", "full", "trigger", "trigger_raw"):
+      self.logger.warning(f"Bad sim.inputs.saif.mode: {mode}. Valid modes are time, full, trigger_raw, or none. "
+                          "Defaulting to none.")
+      mode = "none"
+    saif_opts ["mode"] = None if mode == "none" else mode
 
     if saif_opts ["mode"] == "time":
       saif_opts ["start_time"] = self.get_setting(f"{self.sim_input_prefix}.saif.start_time")
@@ -276,7 +281,8 @@ class xcelium(HammerSimTool, CadenceTool):
         path = reg["path"]
         path = path.split('/')
         special_char =['[',']','#','$',';','!',"{",'}','\\']
-        path = ['@{' + subpath + ' }' if any(char in subpath for char in special_char) else subpath for subpath in path]
+        # The space ends an escaped name, not the backslash that a name in a generate block ends with.
+        path = ['@{' + subpath.rstrip('\\') + ' }' if any(char in subpath for char in special_char) else subpath for subpath in path]
         path='.'.join(path)
         pin = reg["pin"]
         formatted_deposit.append("deposit " + tb_prefix + "." + path + "." + pin + " = " + str(force_val))
@@ -290,7 +296,7 @@ class xcelium(HammerSimTool, CadenceTool):
     prefix = sim_opts["tb_name"] + '.' + sim_opts["tb_dut"]
 
     f = open(self.sdf_cmd_file,"w+")
-    f.write(f'SDF_FILE = "{self.sdf_file}", \n')
+    f.write(f'SDF_FILE = "{os.path.join(os.getcwd(), self.sdf_file or "")}", \n')
     f.write(f'MTM_CONTROL = "MAXIMUM", \n')
     f.write(f'SCALE_TYPE = "FROM_MAXIMUM", \n')
     f.write(f'SCOPE = {prefix};')
@@ -313,24 +319,24 @@ class xcelium(HammerSimTool, CadenceTool):
     if saif_opts["mode"] == "time":
       saif_start_time = saif_opts["start_time"]
       saif_end_time   = saif_opts["end_time"]
-    elif saif_opts["mode"] == "trigger":
-      self.logger.error("Trigger SAIF mode currently unsupported.")
     elif saif_opts["mode"] == "full":
       pass
     elif saif_opts["mode"] == "trigger_raw":
       saif_start_trigger_raw = saif_opts["start_trigger_raw"]
       saif_end_trigger_raw   = saif_opts["end_trigger_raw"]
-    else:
-      self.logger.warning("Bad saif_mode:${saif_mode}. Valid modes are time, full, trigger, or none. Defaulting to none.")
-      saif_opts["mode"] = None
-    
+
     if saif_opts["mode"] is not None: 
       if saif_opts["mode"] == "time":
         assert saif_start_time
         assert saif_end_time
         stime = TimeValue(saif_start_time)
         etime = TimeValue(saif_end_time)
-        saif_args = saif_args + f'dumpsaif -output ucli.saif -overwrite -scope {prefix} -start {stime.value_in_units("ns")}ns -stop{etime.value_in_units("ns")}ns'
+        dump = f"dumpsaif -output ucli.saif -overwrite -scope {prefix}"
+        at = "stop -create -time {}ns -absolute -continue -execute {{{}}}"
+        start = stime.value_in_units("ns")
+        saif_args = "\n".join([
+          at.format(start, dump) if start > 0 else dump,
+          at.format(etime.value_in_units("ns"), "dumpsaif -end; set ::saif_ended 1")])
       elif saif_opts["mode"] == "full":
         saif_args = saif_args + f"dumpsaif -output ucli.saif -overwrite -scope {prefix}"
       elif saif_opts["mode"] == "trigger_raw":
@@ -353,10 +359,13 @@ class xcelium(HammerSimTool, CadenceTool):
     if wav_opts["type"] is not None:
       if wav_opts["type"]   == "VCD":  f.write(f'database -open -vcd vcddb -into {wav_opts["dump_name"]}.vcd -default {wav_opts_proc["compression"]} \n')
       elif wav_opts["type"] == "EVCD": f.write(f'database -open -evcd evcddb -into {wav_opts["dump_name"]}.evcd -default {wav_opts_proc["compression"]} \n')
-      elif wav_opts["type"] == "SHM":  f.write(f'database -open -shm shmdb -into {wav_opts["dump_name"]}.shm -event -default {wav_opts_proc["compression"]} {wav_opts_proc["shm_incr"]} \n')
+      elif wav_opts["type"] == "SHM":  f.write(f'database -open -shm shmdb -into {wav_opts["dump_name"]}.shm -event -default {wav_opts_proc["compression"]} -incsize {wav_opts_proc["shm_incr"]} \n')
       if wav_opts_proc["probe_paths"] is not None: 
         [f.write(f'{wav_opts_proc["probe_paths"]}\n')]
       if wav_opts_proc["tcl_opts"] is not None: [f.write(f'{wav_opts_proc["tcl_opts"]}\n')]
+      if wav_opts_proc["probe_paths"] is None and wav_opts_proc["tcl_opts"] is None:
+        sim_opts = self.extract_sim_opts()[1]
+        f.write(f'probe -create {sim_opts["tb_name"]}.{sim_opts["tb_dut"]} -all -depth all \n')
     
     # Deposit gl values.
     if self.level.is_gatelevel(): 
@@ -371,11 +380,28 @@ class xcelium(HammerSimTool, CadenceTool):
     f.write("run \n")
     
     # Close databases and dumps properly.
-    f.write("dumpsaif -end \n")
-    f.write("database -close *db \n")
+    if saif_opts["mode"] is not None:
+      f.write("if {![info exists ::saif_ended]} {dumpsaif -end} \n")
+    if wav_opts["type"] is not None:
+      f.write("database -close *db \n")
     f.write("exit")
     f.close()  
     return True
+
+  def handle_errors(self, output: str, code: int) -> bool:
+    self.attr_setter("_exit_status", code)
+    return False
+
+  def run_xrun(self, args: List[str]) -> bool:
+    """ Run one of the three steps and tell whether xrun was content with it. """
+    self.attr_setter("_exit_status", 0)
+    self.run_executable(args, cwd=self.run_dir)
+    HammerVLSILogging.enable_colour = True
+    HammerVLSILogging.enable_tag = True
+    status = self.attr_getter("_exit_status", 0)
+    if status != 0:
+      self.logger.error(f"xrun failed in {self.run_dir} (exit status {status}), see the messages above")
+    return status == 0
 
   def compile_xrun(self) -> bool:
     
@@ -386,33 +412,39 @@ class xcelium(HammerSimTool, CadenceTool):
     if not self.check_input_files(self.xcelium_ext):
       return False
 
+    if self.extract_saif_opts()["mode"] == "trigger":
+      self.logger.error("Trigger SAIF mode currently unsupported.")
+      return False
+
     # Gather complation-only options
     xrun_opts     = self.extract_xrun_opts()[1]
-    compile_opts  = self.get_setting(f"{self.tool_config_prefix}.compile_opts", [])       
+    compile_opts  = list(self.get_setting(f"{self.tool_config_prefix()}.compile_opts", []))
     compile_opts.append("-logfile xrun_compile.log")
     if xrun_opts["mce"]: compile_opts.append(self.generate_mc_cmd())
     compile_opts  = ('COMPILE', compile_opts)
     
     arg_file_path = self.generate_arg_file("xrun_compile.arg", "HAMMER-GEN XRUN COMPILE ARG FILE", [compile_opts])
     args =[self.xcelium_bin]
-    args.append(f"-compile -f {arg_file_path}")
+    args.extend(["-compile", "-f", arg_file_path])
     
     self.update_submit_options()  
-    self.run_executable(args, cwd=self.run_dir)
-    HammerVLSILogging.enable_colour = True
-    HammerVLSILogging.enable_tag = True
-    return True
+    return self.run_xrun(args)
     
   def elaborate_xrun(self) -> bool: 
     xrun_opts = self.extract_xrun_opts()[1]
     sim_opts  = self.extract_sim_opts()[1]
-    elab_opts = self.get_setting(f"{self.tool_config_prefix}.elab_opts", [])
+    elab_opts = list(self.get_setting(f"{self.tool_config_prefix()}.elab_opts", []))
     elab_opts.append("-logfile xrun_elab.log")
     elab_opts.append("-glsperf")
     elab_opts.append("-genafile access.txt")  
+    if self.extract_saif_opts()["mode"] is not None or self.extract_waveform_opts()[1]["type"] is not None:
+      # Dumps leave out what the simulator may not read.
+      elab_opts.append("-access +r")
     
+    # RTL also instantiates cells of the technology, such as SRAMs and pads.
+    elab_opts.extend(self.get_verilog_models())
+
     if self.level.is_gatelevel():
-      elab_opts.extend(self.get_verilog_models())    
       if sim_opts["timing_annotated"]:
         self.generate_sdf_cmd_file()
         elab_opts.append(f"-sdf_cmd_file {self.sdf_cmd_file}")  
@@ -430,11 +462,10 @@ class xcelium(HammerSimTool, CadenceTool):
         
     arg_file_path = self.generate_arg_file("xrun_elab.arg", "HAMMER-GEN XRUN ELAB ARG FILE", [elab_opts])
     args =[self.xcelium_bin]
-    args.append(f"-elaborate -f {arg_file_path}")
+    args.extend(["-elaborate", "-f", arg_file_path])
     
     self.update_submit_options()
-    self.run_executable(args, cwd=self.run_dir)
-    return True
+    return self.run_xrun(args)
 
   def sim_xrun(self) -> bool:
     sim_opts  = self.extract_sim_opts()[1]
@@ -451,11 +482,10 @@ class xcelium(HammerSimTool, CadenceTool):
                                            sim_opt_removal = sim_opts_removal,
                                            xrun_opt_removal = xrun_opts_removal)    
     args =[self.xcelium_bin]
-    args.append(f"-R -f {arg_file_path} -input {self.sim_tcl_file}")
+    args.extend(["-R", "-f", arg_file_path, "-input", self.sim_tcl_file])
 
     self.generate_sim_tcl() 
     self.update_submit_options()
-    self.run_executable(args, cwd=self.run_dir)
-    return True
+    return self.run_xrun(args)
 
 tool = xcelium
