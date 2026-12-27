@@ -5,17 +5,21 @@
 #  See LICENSE for licence details.
 
 # pylint: disable=invalid-name
+import contextlib
+import errno
 import importlib.resources
 import json
 import numbers
 import os
 import re
+import shutil
+import time
 from pathlib import Path
 from decimal import Decimal
 from enum import Enum
 from importlib import resources
 from functools import lru_cache, reduce
-from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional,
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional,
                     Set, Tuple, Union)
 
 from hammer.logging import HammerVLSILogging, HammerVLSILoggingContext
@@ -890,6 +894,54 @@ def dependency_record(obj_dir: str, block: Optional[str] = None) -> str:
     return os.path.join(obj_dir, f"master_database-{block}.json" if block else "master_database.json")
 
 
+RECORD_LOCK_SECONDS = 10.0
+
+
+@contextlib.contextmanager
+def record_lock(record: Path) -> Iterator[None]:
+    """Keep other stages from changing the record until the block ends. A lock that stays for RECORD_LOCK_SECONDS was
+    left by a stage that was killed, and in a folder where no file can be created there is no lock."""
+    lock = record.with_name(record.name + ".lock")
+    deadline = time.monotonic() + RECORD_LOCK_SECONDS
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            if time.monotonic() < deadline:
+                time.sleep(0.02)
+                continue
+        except OSError:
+            pass
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
+
+
+def write_record(record: Path, contents: str) -> None:
+    """Replace the record in one step, so that a stage that reads it never gets half of it and a full disk leaves the
+    old one. Where a file cannot take the place of the record, the record itself is written."""
+    target = Path(os.path.realpath(record))
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(contents)
+        if target.exists():
+            group = target.stat().st_gid
+            if tmp.stat().st_gid != group:
+                os.chown(tmp, -1, group)
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        record.write_text(contents)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 class HammerDatabase:
     """
     Define a database which is composed of a set of overridable configs.
@@ -931,7 +983,7 @@ class HammerDatabase:
 
         self.stageGraph = StageGraph()
 
-        self._pending_master_db: Optional[Tuple[Path, str]] = None
+        self._pending_master_db: Optional[Tuple[Path, str, str, str]] = None
 
         self._hammer_dir: Optional[str] = None
 
@@ -1308,7 +1360,8 @@ class HammerDatabase:
         affectedStages = set()
         stagePath = set()
 
-        new_db_contents = json.loads(config_json if config_json is not None else self.get_database_json())
+        config_json = config_json if config_json is not None else self.get_database_json()
+        new_db_contents = json.loads(config_json)
         # vlsi.builtins.* describe the config files given, not the design, and differ between syn's and par's inputs.
         _MASTER_DB_SKIP_KEYS = ({"vlsi.hammer_dir"} | run_control_keys(new_db_contents)
                                 | run_control_keys(master_db_contents or {})
@@ -1419,17 +1472,25 @@ class HammerDatabase:
             if self._hammer_dir is not None:
                 master_db_contents["vlsi.hammer_dir"] = self._hammer_dir
             master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-            self._pending_master_db = (master_path, master_db_contents_str)
+            self._pending_master_db = (master_path, master_db_contents_str, stage, config_json)
         else:
             self._pending_master_db = None
             print(f"Database unchanged, can skip {stage}")
         return config_change_flag or force
 
     def commit_master_database(self) -> None:
-        """Write the pending master database update to disk. Call only after a successful stage run."""
+        """Write the pending master database update to disk. Call only after a successful stage run.
+
+        The update is worked out again from what the file holds by now, since a stage that ran at the same time may have
+        written its own settings and marks into it.
+        """
         if self._pending_master_db is not None:
-            master_path, contents = self._pending_master_db
-            master_path.write_text(contents)
+            master_path, _, stage, config_json = self._pending_master_db
+            with record_lock(master_path):
+                with contextlib.redirect_stdout(None):
+                    self.stage_change_check(stage, str(master_path), force=True, config_json=config_json)
+                contents = self._pending_master_db[1]
+                write_record(master_path, contents)
             print(f"Updated Database exported to {master_path}")
             self._pending_master_db = None
             self._mirror_master_to_db(master_path, contents)
@@ -1475,23 +1536,25 @@ class HammerDatabase:
         """
         master_path = Path(filename)
         master_db_contents: Optional[dict]
-        try:
-            text = master_path.read_text()
-            if text.strip() == "":
-                raise ValueError("master database file is empty")
-            loaded = json.loads(text)
-            master_db_contents = loaded if isinstance(loaded, dict) else None
-        except (FileNotFoundError, json.JSONDecodeError, ValueError):
-            master_db_contents = dict()
+        with record_lock(master_path):
+            try:
+                text = master_path.read_text()
+                if text.strip() == "":
+                    raise ValueError("master database file is empty")
+                loaded = json.loads(text)
+                master_db_contents = loaded if isinstance(loaded, dict) else None
+            except (FileNotFoundError, json.JSONDecodeError, ValueError):
+                master_db_contents = dict()
 
-        if reason == "pending":
-            print(f"marking {stage} needs-rerun until this run completes")
-        else:
-            print("setting NeedsToReRun True for " + str(stage))
-            print(f"STAGE FAILED, REQUIRING RERUN")
-        master_db_contents[stage + ".needsToRerun"] = True
-        master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-        master_path.write_text(master_db_contents_str)
+            if reason == "pending":
+                print(f"marking {stage} needs-rerun until this run completes")
+            else:
+                print("setting NeedsToReRun True for " + str(stage))
+                print(f"STAGE FAILED, REQUIRING RERUN")
+            master_db_contents[stage + ".needsToRerun"] = True
+            master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4,
+                                                separators=(',', ': '))
+            write_record(master_path, master_db_contents_str)
         print(f"Updated Database exported to {master_path}")
         self._mirror_master_to_db(master_path, master_db_contents_str)
 
@@ -1504,19 +1567,20 @@ class HammerDatabase:
         :param filename: The record of that block
         """
         master_path = Path(filename)
-        try:
-            contents = json.loads(master_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return
-        marked = [stage]
-        for name in marked:
-            marked += [later.name for later in self.stageGraph.stageDict[name].next if later.name not in marked]
-        if not isinstance(contents, dict) or all(contents.get(name + ".needsToRerun") is True for name in marked):
-            return
-        contents.update({name + ".needsToRerun": True for name in marked})
-        print(f"setting NeedsToReRun True for {stage} and every later stage in {master_path}")
-        contents_str = json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-        master_path.write_text(contents_str)
+        with record_lock(master_path):
+            try:
+                contents = json.loads(master_path.read_text())
+            except (FileNotFoundError, ValueError):
+                return
+            marked = [stage]
+            for name in marked:
+                marked += [later.name for later in self.stageGraph.stageDict[name].next if later.name not in marked]
+            if not isinstance(contents, dict) or all(contents.get(name + ".needsToRerun") is True for name in marked):
+                return
+            contents.update({name + ".needsToRerun": True for name in marked})
+            print(f"setting NeedsToReRun True for {stage} and every later stage in {master_path}")
+            contents_str = json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
+            write_record(master_path, contents_str)
         self._mirror_master_to_db(master_path, contents_str)
 
 def load_config_from_string(contents: str, is_yaml: bool, path: str = "unspecified") -> dict:
