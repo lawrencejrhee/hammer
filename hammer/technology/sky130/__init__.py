@@ -200,7 +200,13 @@ class SKY130Tech(HammerTechnology):
                 # note that innovus still recognizes and uses this cell as a buffer
                 # TODO(jimfang) https://github.com/ucb-bar/hammer/blob/516aedb55385e9e3d9237738db5c8c2978e6475c/hammer/synthesis/genus/__init__.py#L337 - wrong tcl call for newer innovus versions?
                 SpecialCell(
-                    cell_type=CellType("ctsbuffer"), name=["sky130_fd_sc_hd__clkbuf_1"]
+                    cell_type=CellType("ctsbuffer"),
+                    # OpenROAD drives the root of the tree with the first one.
+                    name=[
+                        "sky130_fd_sc_hd__clkbuf_16",
+                        "sky130_fd_sc_hd__clkbuf_8",
+                        "sky130_fd_sc_hd__clkbuf_4"
+                    ]
                 ),
                 
                 # TODO(jimfang) below newly added
