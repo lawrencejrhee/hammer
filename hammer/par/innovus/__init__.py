@@ -2371,6 +2371,19 @@ foreach name {names(pins)} {{
             f"die_size=[{width}, {height}, {left}, {bottom}, {right}, {top}])"
         )
 
+    @staticmethod
+    def macro_blockage_layers_tcl(inst: str, layers: List[str]) -> str:
+        """ Set pg_blockage_layers to those of the layers that are not above the supply pins of a macro. """
+        pin_layers = f"[get_db insts {inst}] .base_cell.pg_base_pins.physical_pins.layer_shapes.layer"
+        return "\n".join([
+            f"set pg_pin_layers [get_db {pin_layers} -if {{.type == routing}}]",
+            "set pg_pin_top [lindex [lsort -integer [get_db $pg_pin_layers .route_index]] end]",
+            f"set pg_blockage_layers [lmap layer {{{' '.join(layers)}}} {{",
+            "    if {$pg_pin_top ne {} && [get_db [get_db layers $layer] .route_index] > $pg_pin_top} continue",
+            "    set layer",
+            "}]",
+        ])
+
     def generate_floorplan_py(self) -> List[str]:
         """
         Generate floorplan.py content — Python-native equivalent of generate_floorplan_tcl.
@@ -2459,8 +2472,13 @@ foreach name {names(pins)} {{
                                 f"_pg_blockage_shape = db().get(db().hinsts({new_path!r}) or "
                                 f"db().insts({new_path!r})).place_halo_polygon"
                             )
+                            blockage_layers = repr(cover_layers)
+                            if constraint.top_layer is None:
+                                blockage_layers = "_pg_blockage_layers"
+                                command = self.macro_blockage_layers_tcl("{" + new_path + "}", cover_layers)
+                                output.append(f"{blockage_layers} = tcl.eval({command!r}).split()")
                             output.append(
-                                f"create_route_blockage(pg_nets=True, layers={cover_layers!r}, "
+                                f"create_route_blockage(pg_nets=True, layers={blockage_layers}, "
                                 f"polygon=_pg_blockage_shape)"
                             )
                 elif constraint.type == PlacementConstraintType.Obstruction:
@@ -2698,7 +2716,12 @@ foreach name {names(pins)} {{
                             inst=new_path, s=place_push_out))
                         output.append("set pg_blockage_shape [get_db [get_db hinsts {inst}][get_db insts {inst}] .place_halo_polygon]".format(
                             inst=new_path))
-                        output.append("create_route_blockage -pg_nets -layers {{{layers}}} -polygon $pg_blockage_shape".format(layers=" ".join(cover_layers)))
+                        blockage_layers = "{" + " ".join(cover_layers) + "}"
+                        if constraint.top_layer is None:
+                            blockage_layers = "$pg_blockage_layers"
+                            output.append(self.macro_blockage_layers_tcl(new_path, cover_layers))
+                        output.append(f"create_route_blockage -pg_nets -layers {blockage_layers} "
+                                      f"-polygon $pg_blockage_shape")
 
                 elif constraint.type == PlacementConstraintType.Obstruction:
                     obs_types = get_or_else(constraint.obs_types, [])  # type: List[ObstructionType]
