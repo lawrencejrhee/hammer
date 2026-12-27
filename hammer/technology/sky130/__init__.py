@@ -1627,11 +1627,10 @@ class SKY130Tech(HammerTechnology):
                 )
             )
         else:
-            pegasus_hooks.append(
-                HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_short_tie_cell_resistors
-                )
-            )
+            pegasus_hooks += [
+                HammerTool.make_post_insertion_hook("generate_lvs_ctl_file", rule)
+                for rule in (pegasus_lvs_short_tie_cell_resistors, pegasus_lvs_leave_out_antenna_diodes)
+            ]
         hooks = {"calibre": calibre_hooks, "pegasus": pegasus_hooks}
         return hooks.get(tool_name, [])
 
@@ -2210,6 +2209,13 @@ def pegasus_lvs_short_tie_cell_resistors(ht: HammerTool) -> bool:
     # The Cadence decks extract the poly resistors between the rails and the outputs of the tie cell as wires.
     with open(ht.lvs_ctl_file, "a") as f:  # type: ignore
         f.write("\nlvs_filter_device R(SKY130_FD_PR__RES_GENERIC_PO) -short -source;\n")
+    return True
+
+def pegasus_lvs_leave_out_antenna_diodes(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Leave out the antenna diodes only in LVS"
+    # The netlist does not name the cells that routing adds against antennas: their diode has an area of 0.435 um^2.
+    with open(ht.lvs_ctl_file, "a") as f:  # type: ignore
+        f.write("\nlvs_filter_device D(DIODE_PW2ND_05V5) -prop a -lege 0.43 0.44 -open -layout;\n")
     return True
 
 def sram22_lvs_recognize_gates_all(ht: HammerTool) -> bool:
