@@ -344,7 +344,7 @@ requires-dist = [
     { name = "networkx", specifier = ">=3.0,<4" },
     { name = "numpy", specifier = ">=1.23.0,<2" },
     { name = "psycopg2-binary", marker = "extra == 'cache'", specifier = ">=2.9.11,<3" },
-    { name = "pydantic", specifier = ">=2.12.2,<3" },
+    { name = "pydantic", specifier = ">=2.6.3,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "ruamel-yaml", specifier = ">=0.17.21,<0.18" },
     { name = "sphinxcontrib-mermaid", specifier = ">=0.8.1,<0.9" },
