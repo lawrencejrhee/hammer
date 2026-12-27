@@ -719,11 +719,9 @@ class Voltus(HammerPowerTool, CadenceTool):
         return passed
 
     def run_voltus(self) -> bool:
-        verbose_append = self.verbose_append
-
         """Close out the power script and run Voltus"""
         # Quit Voltus
-        verbose_append("exit")
+        self.append_script_end()
 
         # Create power analysis script
         power_tcl_filename = os.path.join(self.run_dir, "power.tcl")
@@ -752,12 +750,12 @@ class Voltus(HammerPowerTool, CadenceTool):
 
         args = base_args.copy()
         args.append(power_tcl_filename)
-        self.run_executable(args, cwd=self.run_dir)
+        output = self.run_executable(args, cwd=self.run_dir)
 
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
-        return True
+        return self.check_script_end(output, power_tcl_filename)
 
 
 

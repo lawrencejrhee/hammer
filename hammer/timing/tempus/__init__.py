@@ -278,7 +278,7 @@ class Tempus(HammerTimingTool, CadenceTool):
 
     def run_tempus(self) -> bool:
         # Quit
-        self.append("exit")
+        self.append_script_end()
 
         # Write main dofile
         timing_script = os.path.join(self.run_dir, "timing.tcl")
@@ -297,14 +297,12 @@ class Tempus(HammerTimingTool, CadenceTool):
         # TODO: think of a more elegant way to do this?
         HammerVLSILogging.enable_colour = False
         HammerVLSILogging.enable_tag = False
-        self.run_executable(args, cwd=self.run_dir)
+        output = self.run_executable(args, cwd=self.run_dir)
         # TODO: check for errors and deal with them
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
-        # TODO: check that timing run was successful
-
-        return True
+        return self.check_script_end(output, timing_script)
 
 def tempus_global_settings(ht: HammerTool) -> bool:
     """Settings that need to be reapplied at every tool invocation"""

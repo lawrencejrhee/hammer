@@ -10,6 +10,7 @@ import zlib
 
 from hammer.vlsi import HammerTool, HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, ILMStruct
 from hammer.vlsi.constraints import MMMCCorner, MMMCCornerType
+from hammer.vlsi.submit_command import output_file_visible
 from hammer.utils import optional_map, add_dicts, reduce_list_str, add_lists
 import hammer.tech as hammer_tech
 
@@ -417,6 +418,30 @@ if {{ {get_db_str} ne "" }} {{
 
         return ["read_power_intent -{arg} {path}".format(arg=power_spec_arg, path=power_spec_file),
                 "commit_power_intent"]
+
+    @property
+    def script_end_path(self) -> str:
+        return os.path.join(self.run_dir, f"{self.name}.finished")
+
+    def append_script_end(self) -> None:
+        """ Finish the script of a tool that exits with 0 also when a command of the script failed. """
+        if os.path.isfile(self.script_end_path):
+            os.remove(self.script_end_path)
+        self.append(f"close [open {{{self.script_end_path}}} w]")
+        self.append("exit")
+
+    def check_script_end(self, output: str, script: str) -> bool:
+        """ Whether the tool got to the end that append_script_end wrote; fill_outputs fails when it did not. """
+        failed = "(IMPSE-110)" in output or "Encountered problems processing file" in output
+        ended = os.path.isfile(self.script_end_path) or (
+            not failed and output_file_visible(self.script_end_path, self.logger))
+        if not ended:
+            self.logger.error(f"{self.name} stopped before the end of {script}, see the messages above")
+        self.attr_setter("_script_ended", ended)
+        return ended
+
+    def fill_outputs(self) -> bool:
+        return super().fill_outputs() and self.attr_getter("_script_ended", True)
 
     def child_modules_tcl(self) -> str:
         """

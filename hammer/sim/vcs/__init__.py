@@ -17,6 +17,7 @@ from hammer.tech import HammerTechnologyUtils
 import os
 import re
 import shutil
+import sys
 import json
 from multiprocessing import Process
 
@@ -229,6 +230,29 @@ class VCS(HammerSimTool, SynopsysTool):
 
         return os.path.exists(self.simulator_executable_path)
 
+    def handle_errors(self, output: str, code: int) -> bool:
+        self.attr_setter("_exit_status", code)
+        return False
+
+    def simulate(self, args: List[str], cwd: str) -> bool:
+        """
+        Run the simulator, which exits with 0 after every simulation that ran, also after $fatal,
+        but also when its script stopped before the simulation started.
+        """
+        self.attr_setter("_exit_status", 0)
+        output = self.run_executable(args, cwd=cwd)
+        status = self.attr_getter("_exit_status", 0)
+        if status == 0 and not re.search(r"^Error: script .* stopped at line \d+", output, re.M):
+            return True
+        self.logger.error(f"The simulation in {cwd} did not run to its end (exit status {status}), "
+                          f"see the messages above")
+        return False
+
+    def simulate_benchmark(self, args: List[str], cwd: str) -> None:
+        """ Run a simulation in a process of its own, which then tells by its exit status how it ended. """
+        if not self.simulate(args, cwd):
+            sys.exit(1)
+
     def run_simulation(self) -> bool:
         if not self.get_setting("sim.inputs.execute_sim"):
             self.logger.warning("Not running any simulations because sim.inputs.execute_sim is unset.")
@@ -385,20 +409,20 @@ class VCS(HammerSimTool, SynopsysTool):
                 bp[ran].join()
                 ran = ran + 1
                 running = running - 1
-            bp.append(Process(target=self.run_executable, args=(args + [benchmark],), kwargs={'cwd':bmark_run_dir}))
+            bp.append(Process(target=self.simulate_benchmark, args=(args + [benchmark], bmark_run_dir)))
             bp[-1].start()
             running = running + 1
         # Make sure we join all remaining runs
         for p in bp:
             p.join()
-
+        ran_to_the_end = all(p.exitcode == 0 for p in bp)
 
         if self.benchmarks == []:
-            self.run_executable(args, cwd=self.run_dir)
+            ran_to_the_end = self.simulate(args, self.run_dir)
 
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
-        return True
+        return ran_to_the_end
 
 tool = VCS

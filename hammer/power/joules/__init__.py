@@ -356,11 +356,9 @@ class Joules(HammerPowerTool, CadenceTool):
         return True
 
     def run_joules(self) -> bool:
-        block_append = self.block_append
-
         """Close out the power script and run Joules"""
         # Quit Joules
-        block_append("exit")
+        self.append_script_end()
 
         # Create power analysis script
         #   with unique filename so that multiple runs don't overwrite each others' TCL scripts
@@ -399,12 +397,12 @@ class Joules(HammerPowerTool, CadenceTool):
         HammerVLSILogging.enable_colour = False
         HammerVLSILogging.enable_tag = False
 
-        self.run_executable(args, cwd=self.run_dir)
+        output = self.run_executable(args, cwd=self.run_dir)
 
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
-        return True
+        return self.check_script_end(output, joules_tcl_filename)
 
 def joules_global_settings(ht: HammerTool) -> bool:
     """Settings that need to be reapplied at every tool invocation"""
