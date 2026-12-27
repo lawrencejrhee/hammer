@@ -84,12 +84,14 @@ class HammerDriver:
         HammerVLSISettings.load_builtins_and_core(self.database)
 
         # Read in the environment config for paths to CAD tools, etc.
+        environment_configs: List[dict] = []
         for config in options.environment_configs:
             if not os.path.exists(config):
                 self.log.error("Environment config %s does not exist!" % (config))
             config_str = Path(config).read_text()
             is_yaml = config.endswith(".yml")
-            self.database.update_environment([hammer_config.load_config_from_string(config_str, is_yaml, str(Path(config).resolve().parent))])
+            environment_configs.append(hammer_config.load_config_from_string(config_str, is_yaml, str(Path(config).resolve().parent)))
+        self.database.update_environment(environment_configs)
 
         # Read in the project config to find the syn, par, and tech.
         project_configs: List[dict] = []
