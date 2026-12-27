@@ -63,6 +63,7 @@ _INFRA_FILES: Tuple[str, ...] = (
     "vlsi/sim_tests.py",
     "vlsi/rtl_check.py",
     "vlsi/fingerprints.py",
+    "vlsi/last_run.py",
     "vlsi/code_fingerprints.py",
     "vlsi/submit_command.py",
     "vlsi/hammer_build_systems.py",

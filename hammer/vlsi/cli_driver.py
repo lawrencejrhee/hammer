@@ -38,6 +38,7 @@ from hammer.utils import add_dicts, deeplist, deepdict, get_or_else, check_funct
 from hammer.config import HammerJSONEncoder, dependency_record
 from hammer.logging import HammerVLSILoggingContext
 from .submit_command import output_file_visible
+from .last_run import LastRun
 
 
 KEY_DIR = tempfile.mkdtemp()
@@ -812,6 +813,10 @@ class CLIDriver:
                     return None
                 for key, value in stage_keys.items():
                     driver.database.set_setting(key, value)
+                memo = fingerprints.action_memo(driver) or {}
+                # Any stage may read a rule deck, but only the fingerprints of drc and lvs hold it.
+                decks = fingerprints.deck_lines(driver.tech, driver.database.get_config(), "synthesis", memo=memo)
+                fingerprinted = [path for path, line in memo.items() if line not in decks[fingerprints.NARROWED_SCOPE]]
 
             if legacy and (action_type == "synthesis" or action_type == "syn"):
                 # Upstream Hammer's syn: whoever invoked the action decided it should run.
@@ -872,7 +877,6 @@ class CLIDriver:
                                                      post_run_func_checked)
                     if skipped is not None:
                         return skipped
-                    driver.log.warning("syn is unchanged, but syn-output.json is missing and the PD cache has no copy; running syn.")
                     run_stage = driver.database.stage_change_check(stage = "syn", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_synthesis_tool(get_or_else(self.syn_rundir, "")):
@@ -881,6 +885,10 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.syn_tool is not None, "load_synthesis_tool was unsuccessful"
+                    last_run = LastRun(driver, "syn", driver.syn_tool.run_dir, record, fingerprinted)
+                    if not self._explicit_start_given:
+                        last_run.start_over_if_changed("synthesis")
+                    last_run.watch(driver.syn_tool)
                     # Resume a previous partial run from its last tool-confirmed
                     # checkpoint (write_db pre_<step>), unless the user gave
                     # explicit flow control or --force.
@@ -934,7 +942,7 @@ class CLIDriver:
                         start_step=self._explicit_start_step or self._explicit_after_step,
                         start_inclusive=self._explicit_after_step is None,
                         log_name="genus.log", step_names=_steps)
-                    from hammer.vlsi.pd_cache import cache_or_run
+                    last_run.goes_on = self._explicit_start_given or resume_plan is not None
                     from hammer.vlsi import error_scan
                     scans = []
                     tool_rundir = driver.syn_tool.run_dir
@@ -956,7 +964,7 @@ class CLIDriver:
                     was_done = _is_done(record, "syn")
                     driver.database.revert_rerun(stage = "syn", filename = record, reason = "pending")
                     try:
-                        success, output = cache_or_run(
+                        success, output = last_run.cache_or_run(
                             driver, "synthesis",
                         rundir=driver.syn_tool.run_dir,
                         output_filename="syn-output.json",
@@ -1011,7 +1019,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     self._mark_blocks_above(driver)
-                    driver.database.commit_master_database()
+                    last_run.commit(output)
                     substep_resume.clear_checkpoint_db(driver, "synthesis", rundir=driver.syn_tool.run_dir)
                     if resume_plan is not None and tool_ran:
                         # the resumed run finished: credit the skipped steps'
@@ -1044,7 +1052,6 @@ class CLIDriver:
                                                      post_run_func_checked)
                     if skipped is not None:
                         return skipped
-                    driver.log.warning("par is unchanged, but par-output.json is missing and the PD cache has no copy; running par.")
                     run_stage = driver.database.stage_change_check(stage = "par", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_par_tool(get_or_else(self.par_rundir, "")):
@@ -1053,6 +1060,10 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.par_tool is not None, "load_par_tool was unsuccessful"
+                    last_run = LastRun(driver, "par", driver.par_tool.run_dir, record, fingerprinted)
+                    if not self._explicit_start_given:
+                        last_run.start_over_if_changed("par")
+                    last_run.watch(driver.par_tool)
                     # Resume a previous partial par run from its last completed
                     # checkpoint (write_db pre_<step> directory), unless the user
                     # gave explicit flow control or --force.
@@ -1102,7 +1113,7 @@ class CLIDriver:
                         start_step=self._explicit_start_step or self._explicit_after_step,
                         start_inclusive=self._explicit_after_step is None,
                         log_name="innovus.log", step_names=_steps)
-                    from hammer.vlsi.pd_cache import cache_or_run
+                    last_run.goes_on = self._explicit_start_given or par_resume_plan is not None
                     from hammer.vlsi import error_scan
                     scans = []
                     tool_rundir = driver.par_tool.run_dir
@@ -1124,7 +1135,7 @@ class CLIDriver:
                     was_done = _is_done(record, "par")
                     driver.database.revert_rerun(stage = "par", filename = record, reason = "pending")
                     try:
-                        success, output = cache_or_run(
+                        success, output = last_run.cache_or_run(
                             driver, "par",
                         rundir=driver.par_tool.run_dir,
                         output_filename="par-output.json",
@@ -1166,7 +1177,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     self._mark_blocks_above(driver)
-                    driver.database.commit_master_database()
+                    last_run.commit(output)
                     substep_resume.clear_checkpoint_db(driver, "par", rundir=driver.par_tool.run_dir)
                     if par_resume_plan is not None and par_tool_ran:
                         try:
@@ -1197,7 +1208,6 @@ class CLIDriver:
                                                      post_run_func_checked, restore=False)
                     if skipped is not None:
                         return skipped
-                    driver.log.warning("drc is unchanged, but drc-output.json is missing; running drc.")
                     run_stage = driver.database.stage_change_check(stage = "drc", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_drc_tool(get_or_else(self.drc_rundir, "")):
@@ -1207,6 +1217,9 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.drc_tool is not None, "load_drc_tool was unsuccessful"
+                    if not legacy:
+                        last_run = LastRun(driver, "drc", driver.drc_tool.run_dir, record, fingerprinted)
+                        last_run.watch(driver.drc_tool)
                     if legacy:
                         legacy_hammer.forget_stage_records(driver, "drc", driver.drc_tool.run_dir, record)
                     else:
@@ -1225,7 +1238,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     if not legacy:
-                        driver.database.commit_master_database()
+                        last_run.commit(output)
                     dump_config_to_json_file(os.path.join(driver.drc_tool.run_dir, "drc-output.json"), output)
                     dump_config_to_json_file(os.path.join(driver.drc_tool.run_dir, "drc-output-full.json"),
                                             self.get_full_config(driver, output))
@@ -1244,7 +1257,6 @@ class CLIDriver:
                                                      post_run_func_checked, restore=False)
                     if skipped is not None:
                         return skipped
-                    driver.log.warning("lvs is unchanged, but lvs-output.json is missing; running lvs.")
                     run_stage = driver.database.stage_change_check(stage = "lvs", filename = record, force = True, config_json = pre_tool_config)
                 if run_stage:
                     if not driver.load_lvs_tool(get_or_else(self.lvs_rundir, "")):
@@ -1254,6 +1266,9 @@ class CLIDriver:
                     else:
                         post_load_func_checked(driver)
                     assert driver.lvs_tool is not None, "load_lvs_tool was unsuccessful"
+                    if not legacy:
+                        last_run = LastRun(driver, "lvs", driver.lvs_tool.run_dir, record, fingerprinted)
+                        last_run.watch(driver.lvs_tool)
                     if legacy:
                         legacy_hammer.forget_stage_records(driver, "lvs", driver.lvs_tool.run_dir, record)
                     else:
@@ -1299,7 +1314,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     if not legacy:
-                        driver.database.commit_master_database()
+                        last_run.commit(output)
                     dump_config_to_json_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output.json"), output)
                     dump_config_to_json_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output-full.json"),
                                             self.get_full_config(driver, output))
@@ -2072,15 +2087,23 @@ class CLIDriver:
         """
         Output of a stage skipped as unchanged, restoring its rundir from the PD cache if it is gone.
         Refreshes <prefix>-output-full.json from the current project config, since the bridges build
-        the next stage's input from it. Returns None when <prefix>-output.json is missing or unreadable.
+        the next stage's input from it, and renews its time, which make goes by. Returns None when the stage
+        has to run: what its last run left or read is not the same any more, or <prefix>-output.json is missing
+        or unreadable.
         restore=False skips the cache lookup, for stages the PD cache never stores (drc, lvs).
         """
         from hammer.vlsi.pd_cache import try_restore_from_cache
         output_name = f"{prefix}-output.json"
+        reason = LastRun(driver, prefix, run_dir, dependency_record(driver.obj_dir, self._block)).reason_to_run()
+        if reason is not None:
+            driver.log.warning(f"{reason}; running {prefix}.")
+            return None
         if restore:
             try_restore_from_cache(driver, stage_tag, rundir=run_dir, output_filename=output_name)
         output_path = os.path.join(run_dir, output_name)
         if not os.path.exists(output_path):
+            copy = " and the PD cache has no copy" if restore else ""
+            driver.log.warning(f"{prefix} is unchanged, but {output_name} is missing{copy}; running {prefix}.")
             return None
         try:
             with open(output_path, "r") as f:
@@ -2092,9 +2115,10 @@ class CLIDriver:
             driver.log.warning(f"Skip-path: {output_path} does not hold a config.")
             return None
         post_run(driver)
+        full_path = os.path.join(run_dir, f"{prefix}-output-full.json")
         try:
-            dump_config_to_json_file_if_changed(os.path.join(run_dir, f"{prefix}-output-full.json"),
-                                                self.get_full_config(driver, output))
+            dump_config_to_json_file_if_changed(full_path, self.get_full_config(driver, output))
+            os.utime(full_path)
         except (ValueError, OSError) as e:
             driver.log.warning(f"Skip-path: could not refresh {prefix}-output-full.json ({e}).")
         return output
