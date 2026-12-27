@@ -545,6 +545,14 @@ if {{ {get_db_str} ne "" }} {{
         close $write_regs_ir
         '''
 
+    def reg_paths_as_printed(self, path: str) -> bool:
+        """Whether process_reg_paths still has to work on the list at path, as after a run that was interrupted."""
+        try:
+            with open(path) as f:
+                return any(isinstance(reg, str) for reg in json.load(f))
+        except (OSError, ValueError):
+            return False
+
     def process_reg_paths(self, path: str) -> bool:
         # Post-process the all_regs list here to avoid having too much logic in TCL
         with open(path, "r+") as f:
@@ -556,7 +564,8 @@ if {{ {get_db_str} ne "" }} {{
                 # If the net is part of a generate block, the generated names have a "." in them and the whole name
                 # needs to be escaped.
                 for index, node in enumerate(split):
-                    if "." in node:
+                    # So does the name of an instance in an array.
+                    if "." in node or ("[" in node and index < len(split) - 2):
                         split[index] = "\\" + node + "\\"
                 # If the last net is part of a bus, it needs to be escaped. The bus index is not always at the
                 # end of the name: Genus can name a register counter_reg[0]7, which is escaped all the same.
@@ -574,11 +583,15 @@ if {{ {get_db_str} ne "" }} {{
                     with open(os.path.join(os.path.dirname(ilm.dir), "find_regs_paths.json"), "r") as crf:
                         child_regs = json.load(crf)
                     for inst_path in mod_path[1]:
+                        inst_path = "/".join("\\" + node + "\\" if "." in node or "[" in node else node
+                                             for node in inst_path.split("/"))
                         prefixed_regs = copy.deepcopy(child_regs)
                         for reg in prefixed_regs:
                             reg.update({'path': os.path.join(inst_path, reg['path'])})
                         reg_paths.extend(prefixed_regs)
 
+            if not reg_paths:
+                f.truncate(0)
             f.seek(0) # Move to beginning to rewrite file
             json.dump(reg_paths, f, indent=2) # Elide the truncation because we are always increasing file size
         return True

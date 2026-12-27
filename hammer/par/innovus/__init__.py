@@ -786,7 +786,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         # Check that the regs paths were written properly if the write_regs step was run
         self.output_seq_cells = self.all_cells_path
         self.output_all_regs = self.all_regs_path
-        if self.ran_write_regs:
+        if self.ran_write_regs or self.reg_paths_as_printed(self.all_regs_path):
             if not os.path.isfile(self.all_cells_path):
                 raise ValueError("Output find_regs_cells.json %s not found" % (self.all_cells_path))
 
