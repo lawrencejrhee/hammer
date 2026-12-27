@@ -61,14 +61,15 @@ DB_ENABLE_SETTING_KEY = "vlsi.substep_resume.db_checkpoints"
 
 # Tool-confirmed checkpoint write, per tool log.
 #   genus prints an explicit completion line per export.
-#   innovus prints when a write STARTS; completion is inferred (see
+#   innovus prints when a write STARTS, to pre_<step>.tmp when it replaces
+#   an older pre_<step>; completion is inferred (see
 #   confirmed_checkpoints): a later write starting means the earlier one
 #   finished, and the newest write is trusted only if the `latest` symlink
 #   (repointed by the script right after write_db returns) points at it, or
 #   at the post_<step> that ends a run which was told to stop.
 _CONFIRM_RE = {
     "genus.log": re.compile(r"Finished exporting design database to file 'pre_([A-Za-z0-9_]+)'"),
-    "innovus.log": re.compile(r"Writing Binary DB to pre_([A-Za-z0-9_]+)/"),
+    "innovus.log": re.compile(r"Writing Binary DB to pre_([A-Za-z0-9_]+)(?:\.tmp)?/"),
 }
 _INFER_COMPLETION = {"innovus.log"}
 
