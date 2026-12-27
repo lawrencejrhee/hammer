@@ -10,6 +10,7 @@ from typing import List, Dict, Optional, Tuple
 
 import os
 import errno
+import re
 from textwrap import dedent
 from datetime import datetime
 
@@ -216,7 +217,7 @@ class Joules(HammerPowerTool, CadenceTool):
     def stim_aliases(self, value: List[str]) -> None:
         self.attr_setter("__stim_aliases", value)
 
-    def get_alias_name(self, read_stim_cmd) -> Tuple[str, bool]:
+    def get_alias_name(self, read_stim_cmd, name: Optional[str] = None) -> Tuple[str, bool]:
         """
         Return Tuple(
             stim alias, 
@@ -233,7 +234,7 @@ class Joules(HammerPowerTool, CadenceTool):
         cmds = read_stim_cmd.split()
         idx_waveform = cmds.index('-file')+1
         waveform_path = cmds[idx_waveform]
-        waveform = os.path.basename(waveform_path)
+        waveform = name or os.path.basename(waveform_path)
         alias = waveform + "_".join(cmds[idx_waveform+1:])
         for c in "./-": # symbols that will likely cause an error
             alias = alias.replace(c,'_')
@@ -269,6 +270,9 @@ class Joules(HammerPowerTool, CadenceTool):
                     report_stem=None,
                     output_formats=['report']))
         power_report_configs += self.get_power_report_configs() # append report configs from yaml file
+        names = self.report_names([report.waveform_path for report in power_report_configs], 1)
+        unnamed = [report.waveform_path for report in power_report_configs if report.report_stem is None]
+        stems = self.report_names(unnamed, 1)
         for report in power_report_configs:
             abspath_waveform = os.path.join(os.getcwd(), report.waveform_path)
             read_stim_cmd = f"read_stimulus -file {abspath_waveform} -dut_instance {self.tb_name}/{tb_dut}"
@@ -293,7 +297,7 @@ class Joules(HammerPowerTool, CadenceTool):
             if report.frame_count:
                 read_stim_cmd += " -frame_count {FRAME_COUNT}".format(FRAME_COUNT=report.frame_count)
 
-            stim_alias, new_stim = self.get_alias_name(read_stim_cmd)
+            stim_alias, new_stim = self.get_alias_name(read_stim_cmd, names[report.waveform_path])
 
             if new_stim:
                 block_append(f"{read_stim_cmd} -alias {stim_alias} -append")
@@ -302,7 +306,7 @@ class Joules(HammerPowerTool, CadenceTool):
                 block_append(f"compute_power -mode {mode} -stim {stim_alias} -append")
 
             # remove only file extension (last .*) in filename
-            waveform_name = '.'.join(os.path.basename(report.waveform_path).split('.')[0:-1])
+            waveform_name = '.'.join(stems.get(report.waveform_path, "").split('.')[0:-1])
 
             inst_str = f"-inst {report.inst}" if report.inst else ""
             module_str = f"-module {report.module}" if report.module else ""
@@ -348,10 +352,13 @@ class Joules(HammerPowerTool, CadenceTool):
                 block_append(f"write_power_profile -stims {stim_alias} -root [get_insts -rtl_type hier] {levels_str} -unit mW -format fsdb -out {report_stem}.profile.fsdb")
 
         saifs = self.get_setting("power.inputs.saifs")
-        for saif in saifs:
-            saif_basename = os.path.basename(saif)
-            block_append("compute_power -mode time_based -stim {SAIF}".format(SAIF=saif_basename))
-            block_append("report_power -stims {SAIF} -indent_inst -unit mW -out {SAIF}.report".format(SAIF=saif_basename))
+        # The files of several benchmarks have the same name, each in a folder of its own.
+        for saif, saif_name in self.report_names([os.path.join(os.getcwd(), path) for path in saifs], 2).items():
+            stim_alias = re.sub(r"\W", "_", saif_name)
+            block_append(f"read_stimulus -file {saif} -dut_instance {self.tb_name}/{tb_dut} "
+                         f"-alias {stim_alias} -append")
+            block_append(f"compute_power -mode average -stim {stim_alias} -append")
+            block_append(f"report_power -stims {stim_alias} -indent_inst -unit mW -out {saif_name}.report")
 
         return True
 

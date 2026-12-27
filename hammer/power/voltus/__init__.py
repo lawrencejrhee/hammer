@@ -2,7 +2,7 @@
 #
 #  See LICENSE for licence details.
 
-from typing import List, Dict, Optional, Callable, cast
+from typing import List, Dict, Optional, Callable, Tuple, cast
 
 import os
 import json
@@ -539,9 +539,9 @@ class Voltus(HammerPowerTool, CadenceTool):
         tb_dut = self.get_setting("power.inputs.tb_dut")
         tb_scope = "{}/{}".format(tb_name, tb_dut)
 
-        # TODO: These times should be either auto calculated/read from the inputs or moved into the same structure as a tuple
-        start_times = self.get_setting("power.inputs.start_times")
-        end_times = self.get_setting("power.inputs.end_times")
+        if len(self.timed_waveforms) < len(self.waveforms):
+            self.logger.warning("power.inputs.start_times and power.inputs.end_times need a time for every waveform: "
+                                f"no active power for {self.waveforms[len(self.timed_waveforms):]}")
 
         # Active Vectorbased Power Analysis
         verbose_append("set_db power_method dynamic_vectorbased")
@@ -550,7 +550,8 @@ class Voltus(HammerPowerTool, CadenceTool):
                                ".fsdb": "fsdb",
                                ".shm": "shm",
                                ".trn": "shm"}
-        for waveform_path, waveform_stime, waveform_etime in zip(self.waveforms, start_times, end_times):
+        names = self.report_names(self.waveforms, 1)
+        for waveform_path, waveform_stime, waveform_etime in self.timed_waveforms:
             stime_ns = TimeValue(waveform_stime).value_in_units("ns")
             etime_ns = TimeValue(waveform_etime).value_in_units("ns")
             # Set format intelligently based on file extension. Strip .gz if present.
@@ -558,7 +559,7 @@ class Voltus(HammerPowerTool, CadenceTool):
             if waveform_format_map.get(waveform_ext) is None:
                 self.logger.error("Only VCD/VPD, FSDB, and SHM waveform formats supported.")
             verbose_append("read_activity_file -reset -format {FORMAT} {WAVEFORM_PATH} -start {stime}ns -end {etime}ns -scope {TESTBENCH}".format(FORMAT=waveform_format_map.get(waveform_ext), WAVEFORM_PATH=os.path.join(os.getcwd(), waveform_path), TESTBENCH=tb_scope, stime=stime_ns, etime=etime_ns))
-            waveform_file = os.path.basename(waveform_path)
+            waveform_file = names[waveform_path]
             # Report based on MMMC mode
             if not corners:
                 verbose_append("report_power -out_dir activePower.{WAVEFORM_FILE}".format(WAVEFORM_FILE=waveform_file))
@@ -578,10 +579,11 @@ class Voltus(HammerPowerTool, CadenceTool):
             verbose_append("report_vector_profile -detailed_report true -out_file activePowerProfile.{WAVEFORM_FILE}".format(WAVEFORM_FILE=waveform_file))
 
         verbose_append("set_db power_method dynamic")
+        names = self.report_names(self.saifs, 2)
         for saif_path in self.saifs:
             verbose_append("set_dynamic_power_simulation -reset")
             verbose_append("read_activity_file -reset -format SAIF {SAIF_PATH} -scope {TESTBENCH}".format(SAIF_PATH=os.path.join(os.getcwd(), saif_path), TESTBENCH=tb_scope))
-            saif_file=".".join(saif_path.split('/')[-2:])
+            saif_file = names[saif_path]
             # Report based on MMMC mode
             if not corners:
                 verbose_append("report_power -out_dir activePower.{SAIF_FILE}".format(SAIF_FILE=saif_file))
@@ -706,16 +708,25 @@ class Voltus(HammerPowerTool, CadenceTool):
     def static_rail(self) -> bool:
         return self.rail_analysis("static", "staticPowerReports")
 
+    @property
+    def timed_waveforms(self) -> List[Tuple[str, str, str]]:
+        """The waveforms to analyze, each with its start and end time."""
+        # TODO: These times should be either auto calculated/read from the inputs or moved into the same structure as a tuple
+        return list(zip(self.waveforms, self.get_setting("power.inputs.start_times"),
+                        self.get_setting("power.inputs.end_times")))
+
     def active_rail(self) -> bool:
         # Vectorless database
         passed = self.rail_analysis("dynamic", "activePowerReports", "activeRailReports")
 
-        # Vectorbased databases
-        for waveform_path in self.waveforms:
-            passed = self.rail_analysis("dynamic", "activePower." + os.path.basename(waveform_path), "activeRailReports." + os.path.basename(waveform_path))
-        for saif_path in self.saifs:
-            saif_file=".".join(saif_path.split('/')[-2:])
-            passed = self.rail_analysis("dynamic", "activePower." + saif_file, "activeRailReports." + saif_file)
+        # Vectorbased databases, which active_power names after its MMMC views when there are any
+        power_dir = "activePowerReports." if self.get_mmmc_corners() else "activePower."
+        names = self.report_names(self.waveforms, 1)
+        for waveform_path, _, _ in self.timed_waveforms:
+            waveform_file = names[waveform_path]
+            passed = self.rail_analysis("dynamic", power_dir + waveform_file, "activeRailReports." + waveform_file)
+        for saif_file in self.report_names(self.saifs, 2).values():
+            passed = self.rail_analysis("dynamic", power_dir + saif_file, "activeRailReports." + saif_file)
         return passed
 
     def run_voltus(self) -> bool:

@@ -98,6 +98,19 @@ class CadenceTool(HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, HammerTo
             minor_version = int(version.split("_")[1][3:])
         return main_version * 100 + minor_version
 
+    @staticmethod
+    def report_names(paths: List[str], parts: int) -> Dict[str, str]:
+        """Name every file after the last parts of its path, with more parts when another file would get that name."""
+        words = {path: os.path.abspath(path).split("/") for path in paths}
+        names = {}  # type: Dict[str, str]
+        for path, own in words.items():
+            others = [other for other in words.values() if other != own]
+            count = parts
+            while any(other[-count:] == own[-count:] for other in others):
+                count += 1
+            names[path] = ".".join((own if count > parts else path.split("/"))[-count:])
+        return names
+
     @property
     def header(self) -> str:
         """
