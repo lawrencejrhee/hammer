@@ -54,6 +54,7 @@ _TMP_RE = re.compile(r"\.tmp\.\d+\.\d+$")
 PATH_SEPARATORS = r"[\s\"'{}\[\]();,=<>|]+"
 _TOKEN_SPLIT_RE = re.compile(PATH_SEPARATORS)
 _MEMO_ATTR = "_fingerprint_memo"
+_TECH_HOOKS_ATTR = "_fingerprint_tech_hooks"
 _UNRESOLVABLE = (AssertionError, ValueError, KeyError, TypeError, ValidationError)
 _BESIDE_DECK_SKIP = (".log", ".json")
 _UNKNOWN = object()
@@ -1367,6 +1368,35 @@ def _own_rundir(driver: Any, cli: Any, stage_tag: str) -> Optional[str]:
     return os.path.join(obj_dir, f"{name}-rundir") if obj_dir else None
 
 
+def _ask_tech_hooks(driver: Any, getter: str, tool: str) -> List[Any]:
+    """What the technology's hook getter gives when the tool's defaults are in the database, as they are once the tool
+    is loaded; tech_hooks hands the same list to the run."""
+    from hammer.vlsi.hammer_vlsi_impl import load_tool
+    database = driver.database
+    before = database.tools
+    not_loaded: Optional[Exception] = None
+    if tool:
+        try:
+            configs, types = load_tool(tool).get_config()
+            database.update_tools(before + configs, types)
+        except Exception as e:
+            not_loaded = e
+    try:
+        hooks = list(getattr(driver.tech, getter)(tool.split(".")[-1]) or [])
+    except Exception as e:
+        raise not_loaded or e
+    finally:
+        database.update_tools(before, [])
+    setattr(driver, _TECH_HOOKS_ATTR, {getter: hooks})
+    return hooks
+
+
+def tech_hooks(driver: Any, getter: str, tool_name: str) -> List[Any]:
+    """The technology's hooks for a run: the ones the fingerprints of this action were computed from, if any."""
+    asked = getattr(driver, _TECH_HOOKS_ATTR, {})
+    return asked[getter] if getter in asked else getattr(driver.tech, getter)(tool_name)
+
+
 def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optional[Iterable[Any]] = None,
                        rtl_include_dirs: Sequence[str] = ()) -> Dict[str, str]:
     """The settings a syn, par, drc or lvs action stores before its dependency check; the vlsi.* values
@@ -1401,7 +1431,7 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
     tool = tool if isinstance(tool, str) else ""
     getter = f"get_tech_{_ACTION_NAMES[tag]}_hooks"
     with _computing(f"{type(tech).__name__}.{getter}"):
-        tech_hooks = list(getattr(tech, getter)(tool.split(".")[-1]) or [])
+        tech_hooks = _ask_tech_hooks(driver, getter, tool)
     user_hooks = list(extra_hooks or [])
     with _computing(f"settings and directories the {tag} tool reads"):
         readers = reader_lines(db, tag, roots, memo, own_rundir)

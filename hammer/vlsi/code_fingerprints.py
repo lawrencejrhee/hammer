@@ -608,6 +608,22 @@ def _import_unit(name: str) -> Optional[Unit]:
     return _hammer_package(parts[1], parts[2])
 
 
+def _helper_unit(name: str, units: Dict[str, Tuple[str, ...]]) -> Optional[Unit]:
+    """A module outside hammer that a tool's code imports, an installed one only when its top package already holds
+    the tool or a base class; None for the standard library, other installed packages and files in units."""
+    if name.split(".")[0] == "hammer":
+        return None
+    path, _ = _resolve_import(name)
+    if not path:
+        return None
+    if _is_foreign(path) and name.split(".")[0] not in {label.split(".")[0] for label in units}:
+        return None
+    path = _norm(path)
+    if any(path == p or path.startswith(p + os.sep) for paths in units.values() for p in paths):
+        return None
+    return name, (path,)
+
+
 def _tool_class(mod: ModuleType) -> Optional[type]:
     tool = getattr(mod, "tool", None)
     if tool is None:
@@ -622,7 +638,8 @@ def _tool_units(mod: ModuleType) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, 
         units[own[0]] = own[1]
     cls = _tool_class(mod)
     for klass in (cls.__mro__ if cls is not None else ()):
-        unit = _module_unit(sys.modules.get(klass.__module__))
+        base = sys.modules.get(klass.__module__)
+        unit = _module_unit(base, own=not _is_stdlib(getattr(base, "__file__", None) or ""))
         if unit is not None and unit[0] not in units:
             units[unit[0]] = unit[1]
     files: Dict[str, List[Tuple[str, str]]] = {}
@@ -636,7 +653,7 @@ def _tool_units(mod: ModuleType) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, 
                 continue
             modname = _module_name(label, rel, single)
             for name in _imported_names(full, modname, rel.endswith("__init__.py")):
-                unit = _import_unit(name)
+                unit = _import_unit(name) or _helper_unit(name, units)
                 if unit is not None and unit[0] not in units:
                     units[unit[0]] = unit[1]
                     pending.append(unit[0])
@@ -652,7 +669,8 @@ def tool_lines(tool_module: Union[str, ModuleType, None]) -> List[str]:
 
 
 def tool_fingerprint(tool_module: Union[str, ModuleType, None]) -> str:
-    """<stage>.tool_fingerprint_sha256: the tool's package, its MRO packages and the hammer packages it imports."""
+    """<stage>.tool_fingerprint_sha256: the tool's package, its MRO packages, and the hammer packages and helper
+    modules it imports."""
     lines = tool_lines(tool_module)
     debug_record(f"tool:{getattr(tool_module, '__name__', tool_module)}", lines)
     return digest_lines(lines)

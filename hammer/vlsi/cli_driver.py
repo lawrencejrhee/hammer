@@ -964,7 +964,7 @@ class CLIDriver:
                         tool_ran.append(True)
                         return driver.run_synthesis(
                             driver.syn_tool.get_tool_hooks() + \
-                            driver.tech.get_tech_syn_hooks(driver.syn_tool.name) + \
+                            fingerprints.tech_hooks(driver, "get_tech_syn_hooks", driver.syn_tool.name) + \
                             list(extra_hooks or []))
                     # write-ahead intent: mark needs-rerun BEFORE the tool runs.
                     # If this process dies uncatchably (SIGKILL, OOM, power),
@@ -1139,7 +1139,7 @@ class CLIDriver:
                         par_tool_ran.append(True)
                         return driver.run_par(
                             driver.par_tool.get_tool_hooks() + \
-                            driver.tech.get_tech_par_hooks(driver.par_tool.name) + \
+                            fingerprints.tech_hooks(driver, "get_tech_par_hooks", driver.par_tool.name) + \
                             list(extra_hooks or []))
                     # write-ahead intent: mark needs-rerun BEFORE the tool runs.
                     # If this process dies uncatchably (SIGKILL, OOM, power),
@@ -1242,7 +1242,7 @@ class CLIDriver:
                         driver.database.revert_rerun(stage = "drc", filename = record, reason = "pending")
                     success, output = driver.run_drc(
                             driver.drc_tool.get_tool_hooks() + \
-                            driver.tech.get_tech_drc_hooks(driver.drc_tool.name) + \
+                            fingerprints.tech_hooks(driver, "get_tech_drc_hooks", driver.drc_tool.name) + \
                             list(extra_hooks or []))
                     if not success:
                         if not legacy:
@@ -1294,7 +1294,7 @@ class CLIDriver:
                     report_time = _lvs_report_time(driver.lvs_tool.run_dir)
                     success, output = driver.run_lvs(
                             driver.lvs_tool.get_tool_hooks() + \
-                            driver.tech.get_tech_lvs_hooks(driver.lvs_tool.name) + \
+                            fingerprints.tech_hooks(driver, "get_tech_lvs_hooks", driver.lvs_tool.name) + \
                             list(extra_hooks or []))
                     if not success:
                         if not legacy:
