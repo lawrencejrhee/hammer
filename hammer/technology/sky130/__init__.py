@@ -1782,9 +1782,6 @@ set_db place_global_place_io_pins true
 set_db opt_honor_fences true
 set_db place_detail_check_cut_spacing true
 set_db place_global_cong_effort high
-set_db place_detail_use_check_drc true
-set_db place_detail_check_route true
-set_db add_fillers_with_drc false
 
 ##########################################################
 # Optimization attributes  [get_db -category opt]
