@@ -6,6 +6,7 @@ from typing import List, Dict, Tuple
 
 import os
 import errno
+import re
 
 from hammer.vlsi import HammerTool, HammerTimingTool, HammerToolStep, HammerToolHookAction, \
        MMMCCornerType
@@ -91,6 +92,15 @@ class Tempus(HammerTimingTool, CadenceTool):
         ]
         return self.make_steps_from_methods(steps)
 
+    def write_clock_tree_sdc(self, kind: str, sdc: str, name: str) -> str:
+        """Write only the commands of one kind from the constraints that place and route wrote."""
+        with open(sdc) as f:
+            commands = f.read().replace("\\\n", " ").splitlines()
+        path = os.path.join(self.run_dir, name)
+        self.write_contents_to_path("\n".join(
+            command for command in commands if re.match(rf"\s*set_{kind}\b", command)), path)
+        return path
+
     def init_design(self) -> bool:
         """ Load design and analysis corners """
         verbose_append = self.verbose_append
@@ -101,6 +111,15 @@ class Tempus(HammerTimingTool, CadenceTool):
         mmmc_path = os.path.join(self.run_dir, "mmmc.tcl")
         self.write_contents_to_path(self.generate_mmmc_script(), mmmc_path)
         verbose_append("read_mmmc {mmmc_path}".format(mmmc_path=mmmc_path))
+
+        # The clock tree that place and route built replaces the ideal clocks of the constraints.
+        if self.post_par_sdcs and not self.hierarchical_mode.is_nonleaf_hierarchical():
+            clocks = self.write_clock_tree_sdc("propagated_clock", self.post_par_sdcs[0], "clock_tree.sdc")
+            sdc_files = f"[concat [get_db constraint_mode:{self.constraint_mode} .sdc_files] {clocks}]"
+            verbose_append(f"update_constraint_mode -name {self.constraint_mode} -sdc_files {sdc_files}")
+            for view, sdc in zip(self.get_analysis_views(), self.post_par_sdcs):
+                latencies = self.write_clock_tree_sdc("clock_latency", sdc, f"{view}.clock_latency.sdc")
+                verbose_append(f"update_analysis_view -name {view} -latency_file {latencies}")
 
         # Read physical LEFs (optional in Tempus)
         lef_files = self.technology.read_libs([
@@ -209,6 +228,7 @@ class Tempus(HammerTimingTool, CadenceTool):
         verbose_append("set_db timing_report_timing_header_detail_info extended")
         # Note this reports everything - setup, hold, recovery, etc.
         verbose_append(f"report_timing -retime path_slew_propagation -max_paths {self.max_paths} > timing.rpt")
+        verbose_append(f"report_timing -early -retime path_slew_propagation -max_paths {self.max_paths} > hold.rpt")
         verbose_append(f"report_timing -unconstrained -debug unconstrained -max_paths {self.max_paths} > unconstrained.rpt")
 
         if self.get_setting("timing.tempus.si_glitch"):

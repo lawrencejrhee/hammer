@@ -1063,6 +1063,9 @@ timing.inputs:
   spefs: null # Optional: Input SPEF files from post-P&R.
   # type: Optional[List[str]]
 
+  post_par_sdcs: null # Optional: Input SDC files from post-P&R, one for each analysis view.
+  # type: Optional[List[str]]
+
   sdf_file: null # Optional: Input SDF file
   # type: Optional[str]
 

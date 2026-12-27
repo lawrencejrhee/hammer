@@ -762,6 +762,7 @@ class HammerDriver:
             return False
         timing_tool.post_synth_sdc = self.database.get_setting("timing.inputs.post_synth_sdc")
         timing_tool.spefs = self.database.get_setting("timing.inputs.spefs")
+        timing_tool.post_par_sdcs = self.database.get_setting("timing.inputs.post_par_sdcs")
         timing_tool.def_file = self.database.get_setting("timing.inputs.def_file")
 
         self.timing_tool = timing_tool
@@ -1179,6 +1180,7 @@ class HammerDriver:
                 "timing.inputs.top_module": output_dict["par.inputs.top_module"],
                 "timing.inputs.post_synth_sdc": output_dict["par.inputs.post_synth_sdc"],
                 "timing.inputs.spefs": output_dict["par.outputs.spefs"],
+                "timing.inputs.post_par_sdcs": output_dict.get("par.outputs.post_par_sdcs", None),
                 "timing.inputs.def_file": output_dict.get("par.outputs.def_file", None),
                 "vlsi.builtins.is_complete": False
             }  # type: Dict[str, Any]

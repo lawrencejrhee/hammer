@@ -750,6 +750,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         outputs["par.outputs.sdf_file"] = self.output_sdf_path
         outputs["par.outputs.def_file"] = self.output_def_path
         outputs["par.outputs.spefs"] = self.output_spef_paths
+        written = all(os.path.isfile(path) for path in self.output_sdc_paths)
+        outputs["par.outputs.post_par_sdcs"] = self.output_sdc_paths if written else None
         return outputs
 
     def fill_outputs(self) -> bool:
@@ -863,6 +865,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             return list(map(lambda c: os.path.join(self.run_dir, "{top}.{corner}.par.spef".format(top=self.top_module, corner=c.name)), corners))
         else:
             return [os.path.join(self.run_dir, "{top}.par.spef".format(top=self.top_module))]
+
+    @property
+    def output_sdc_paths(self) -> List[str]:
+        return [os.path.join(self.run_dir, f"{self.top_module}.{view}.par.sdc") for view in self.get_analysis_views()]
 
     @property
     def output_ilm_sdcs(self) -> List[str]:
@@ -1951,6 +1957,16 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 self.verbose_append(f"write_parasitics -spef_file {spef_path}")
         return True
 
+    def write_sdcs(self) -> bool:
+        """Write the constraints of each view with the clock tree as it was built."""
+        for view, path in zip(self.get_analysis_views(), self.output_sdc_paths):
+            command = f"write_sdc -view {view} {path}"
+            if self.use_python:
+                self.py_append(f"tcl.eval({command!r})")
+            else:
+                self.verbose_append(command)
+        return True
+
 
 
     @property
@@ -2036,6 +2052,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
 
         # Write SPEF
         self.write_spefs()
+
+        # The top level of a hierarchical design is timed with the constraints of its ILMs.
+        if not self.hierarchical_mode.is_nonleaf_hierarchical():
+            self.write_sdcs()
 
         # Make sure that generated-scripts exists.
         os.makedirs(self.generated_scripts_dir, exist_ok=True)

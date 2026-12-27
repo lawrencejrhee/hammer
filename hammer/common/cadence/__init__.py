@@ -168,6 +168,11 @@ class CadenceTool(HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, HammerTo
 
         return sdc_files
 
+    def get_analysis_views(self) -> List[str]:
+        """The names of the views in the MMMC script, in the order of get_mmmc_corners()."""
+        types = {MMMCCornerType.Setup: "setup", MMMCCornerType.Hold: "hold", MMMCCornerType.Extra: "extra"}
+        return [f"{corner.name}.{types[corner.type]}_view" for corner in self.get_mmmc_corners()] or ["my_view"]
+
     def generate_mmmc_script(self) -> str:
         """
         Output for the mmmc.tcl script.

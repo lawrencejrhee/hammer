@@ -689,6 +689,10 @@ timing.inputs:
   # type: Optional[List[str]]
   spefs: Optional[list[str]]
 
+  # Optional: Input SDC files from post-P&R, one for each analysis view.
+  # type: Optional[List[str]]
+  post_par_sdcs: Optional[list[str]]
+
   # Optional: Input SDF file
   # type: Optional[str]
   sdf_file: Optional[str]
