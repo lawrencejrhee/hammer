@@ -1,10 +1,10 @@
 # Specify clock signals
 vlsi.inputs.clocks: [
-  {name: "clock", period: "7ns", uncertainty: "100ps"}
+  {name: "clock", period: "10ns", uncertainty: "100ps"}
 ]
 
 sim.inputs:
-  defines: ["CLOCK_PERIOD=7"]
+  defines: ["CLOCK_PERIOD=10"]
   defines_meta: "append"
   options: ["-timescale=1ns/10ps"]
   options_meta: append
@@ -27,6 +27,9 @@ vlsi.inputs.placement_constraints:
     x: 20
     y: 20
     orientation: r90
+
+# Compare the SRAMs as boxes in LVS
+technology.sky130.lvs_blackbox_srams: true
 
 # Compile all srams in our cache
 vlsi.inputs.sram_parameters: "../../../hammer/technology/sky130/sram-cache.json"

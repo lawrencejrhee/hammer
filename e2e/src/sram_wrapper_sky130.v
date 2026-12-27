@@ -28,7 +28,7 @@ module sram_wrapper_sky130 (
   end
 
   `SRAM_NAME mem0 (
-  .clk(clock),.we(we_reg),.wmask(wmask_reg),
+  .clk(clock),.rstb(1'b1),.ce(1'b1),.we(we_reg),.wmask(wmask_reg),
   .addr(addr_reg),.din(din_reg),.dout(dout)
   );
 

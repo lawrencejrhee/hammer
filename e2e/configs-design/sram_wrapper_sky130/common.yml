@@ -21,8 +21,7 @@ sim.inputs:
   tb_name: "sram_wrapper_sky130_tb"
   tb_dut: "sram_wrapper_sky130_dut"
   defines: *DEFINES
-  defines_meta: append
-  
+
 power.inputs:
   top_module: "sram_wrapper_sky130"
   tb_name: "sram_wrapper_sky130_tb"

@@ -1,0 +1,7 @@
+# Post-Synthesis Simulation
+
+sim.inputs:
+  level: "syn"
+  input_files: ["src/sram_wrapper_sky130_tb.v"]
+  input_files_meta: append
+  timing_annotated: true
