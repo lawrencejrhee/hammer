@@ -59,6 +59,7 @@ technology.sky130:
 
   drc_blackbox_srams: false
   lvs_blackbox_srams: false
+  lvs_blackbox_io_cells: null # true: Pegasus LVS compares the IO cells by name only; null follows lvs_blackbox_srams
 
   io_file: "extra/efabless_template.io"  # IO ring - take this template and modify for your own use
   io_file_meta: prependlocal
@@ -84,7 +85,7 @@ drc.magic.rcfile_meta: lazysubst
 lvs.netgen.setup_file: "${technology.sky130.sky130A}/libs.tech/netgen/setup.tcl"
 lvs.netgen.setup_file_meta: lazysubst
 
-drc.pegasus.exclude_io_cells: true # Leave the sky130_ef_io__* IO cells out of Pegasus DRC; false checks them
+drc.pegasus.exclude_io_cells: false # true leaves the sky130_ef_io__* IO cells out of Pegasus DRC
 
 # When true, sky130_scl Pegasus LVS adds the sky130A primitive netlists and lvs_inconsistent_reduction_threshold -none
 lvs.pegasus.add_130a_primitives: true

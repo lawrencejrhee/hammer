@@ -14,7 +14,7 @@ def _database(project):
 
 
 def test_true_false_and_the_default_are_accepted():
-    assert [_database(p).get_setting(KEY) for p in ({}, {KEY: True}, {KEY: False})] == [True, True, False]
+    assert [_database(p).get_setting(KEY) for p in ({}, {KEY: True}, {KEY: False})] == [False, True, False]
 
 
 @pytest.mark.parametrize("value", ["false", None, 0])

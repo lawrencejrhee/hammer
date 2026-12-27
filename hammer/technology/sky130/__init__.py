@@ -1572,9 +1572,8 @@ class SKY130Tech(HammerTechnology):
                 "generate_drc_ctl_file", false_rules_off
             )
         )
-        # Excludes the IO cells from Pegasus DRC. Signoff has to check them
-        # (Cadence will not black box IO cells), so a signoff driver removes this
-        # step; the chipyard sky130 hammer-driver does, and needs it to exist.
+        # Leaves the IO cells out of Pegasus DRC when drc.pegasus.exclude_io_cells is true.
+        # The chipyard sky130 hammer-driver removes this step by name, so it has to exist.
         pegasus_hooks.append(
             HammerTool.make_post_insertion_hook(
                 "generate_drc_ctl_file", pegasus_drc_blackbox_io_cells
@@ -1592,7 +1591,14 @@ class SKY130Tech(HammerTechnology):
                     "generate_lvs_run_file", sram22_lvs_recognize_gates_all
                 )
             )
-        if self.get_setting("technology.sky130.lvs_blackbox_srams"):
+        blackbox_srams = self.get_setting("technology.sky130.lvs_blackbox_srams")
+        if blackbox_srams or self.get_setting("technology.sky130.lvs_blackbox_io_cells"):
+            pegasus_hooks.append(
+                HammerTool.make_post_insertion_hook(
+                    "generate_lvs_ctl_file", pegasus_lvs_blackbox
+                )
+            )
+        if blackbox_srams:
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
                     "generate_lvs_run_file", calibre_lvs_blackbox_srams
@@ -1600,7 +1606,7 @@ class SKY130Tech(HammerTechnology):
             )
             pegasus_hooks.append(
                 HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_blackbox
+                    "generate_lvs_ctl_file", pegasus_lvs_blackbox_srams
                 )
             )
 
@@ -2041,20 +2047,22 @@ def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
     run_file = ht.lvs_ctl_file  # type: ignore
     with open(run_file, "r+") as f:
         # Remove SRAM SPICE file includes.
-        pattern = 'schematic_path.*({}).*spice;\n'.format('|'.join(SKY130Tech.sky130_sram_names()))
+        pattern = r'schematic_path.*/({}|sram22)\.[^/"]*" spice;\n'.format('|'.join(SKY130Tech.sky130_sram_names()))
         matcher = re.compile(pattern)
         contents = f.read()
         fixed_contents = matcher.sub("", contents) + lvs_box
         f.seek(0)
         f.write(fixed_contents)
+        f.truncate()
     return True
 
-# we'll use 1 hook for all lvs backboxes
 def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
-    assert isinstance(ht, HammerLVSTool), "Blackbox and filter SRAMs only in LVS"
+    assert isinstance(ht, HammerLVSTool), "Blackbox IO cells only in LVS"
+    if ht.get_setting("technology.sky130.lvs_blackbox_io_cells") is False:
+        return True
+    ht.logger.info("Pegasus LVS compares the IO cells by name only: "
+                   "set technology.sky130.lvs_blackbox_io_cells to false to compare them fully")
     lvs_box = ""
-    for name in SKY130Tech.sky130_sram_names():
-        lvs_box += f"\nlvs_black_box {name} -gray"
     run_file = ht.lvs_ctl_file  # type: ignore
     lvs_box += f"\nlvs_black_box simple_por -gray"
     lvs_box += f"\nlvs_black_box sky130_ef_io__* -black"
@@ -2071,13 +2079,7 @@ def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
     lvs_box += f"\nlvs_report_max -all"
 
     with open(run_file, "r+") as f:
-        # Remove SRAM SPICE file includes and specific hardcoded sram22.spice include - this file is on bwrc servers, not on inst machines
-        sram_names_regex = "|".join(SKY130Tech.sky130_sram_names())
-        pattern = rf'schematic_path\s+.*({sram_names_regex}|sram22\.spice)".*spice;\n'
-        matcher = re.compile(pattern)
-
-        contents = f.read()
-        fixed_contents = matcher.sub("", contents)
+        fixed_contents = f.read()
 
         # Replace lvs_power_name and lvs_ground_name lines
         fixed_contents = re.sub(
@@ -2154,6 +2156,8 @@ def pegasus_drc_blackbox_io_cells(ht: HammerTool) -> bool:
     )
     if not ht.get_setting("drc.pegasus.exclude_io_cells"):
         return True
+    ht.logger.warning("Pegasus DRC does not check the IO cells sky130_ef_io__*: "
+                      "set drc.pegasus.exclude_io_cells to false to check them")
     drc_box = ""
     io_cell_names = [
         "sky130_ef_io__*"
