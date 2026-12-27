@@ -1231,6 +1231,35 @@ class _Covered:
         return any(path == p or path.startswith(p.rstrip(os.sep) + os.sep) for p in self.packages())
 
 
+def _env_code_lines(driver: Any, cli: Any, stage: str, tool_name: Optional[str], analysis: _HookAnalysis,
+                    kept: Set[_HookUnit], roots: Roots, lines: Iterable[str]) -> List[str]:
+    """Lines for the environment variables that the kept hook code, the files that it names and the tool's own files
+    read, without what belongs to the hammer package."""
+    from hammer.vlsi import fingerprints
+    signoff = stage in ("drc", "lvs")
+    in_tree = _HAMMER + os.sep
+    code: List[bytes] = []
+    for mod in analysis.mods:
+        if mod.tree is not None and not mod.path.startswith(in_tree):
+            source = _source(mod.path).splitlines()
+            nodes: List[Any] = mod.loose + [u.node for u in kept if u.mod is mod]
+            code += [line for node in nodes for line in source[node.lineno - 1:node.end_lineno]]
+    reads = fingerprints.EnvReads()
+    reads.text(b"\n".join(code), code=True, files=False)
+    name = tool_name if tool_name is not None else _tool_setting(driver, stage)
+    try:
+        units = _tool_units(importlib.import_module(name))[1] if name else {}
+    except Exception:
+        units = {}
+    files = {full for unit in units.values() for full, _ in unit if not os.path.realpath(full).startswith(in_tree)}
+    literal = {"file|" + line: path for (path, _), line in _LITERALS.items() if not line.startswith("<HAMMER>/")}
+    files.update(literal[line] for line in lines if line in literal)
+    for path in files:
+        reads.file(path, signoff)
+    own_rundir = fingerprints._own_rundir(driver, cli, stage) if stage in fingerprints._ACTION_NAMES else None
+    return reads.lines(signoff, roots, fingerprints.action_memo(driver), own_rundir)
+
+
 def _step_lines(func: Any, analyzed: Set[str], covered: _Covered, roots: Roots = ()) -> List[str]:
     """A step's identity, plus its source digest unless it is stdlib, analyzed, or held by another key."""
     func, lines = _unwrap(func, roots)
@@ -1360,6 +1389,7 @@ def hooks_lines(driver: Any, cli: Any, stage_tag: str, tech_hooks: Optional[Iter
             if action.step is not None:
                 step_lines = _step_lines(action.step.func, analyzed, covered, roots)
                 lines.extend(f"step|{src}|{i:04d}|{line}" for line in step_lines)
+    lines.extend(_env_code_lines(driver, cli, stage, tool_name, analysis, kept, roots, lines))
     return lines
 
 

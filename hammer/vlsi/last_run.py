@@ -6,6 +6,7 @@ goes on.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -50,6 +51,7 @@ _RTL_NAME = re.compile(r'(?:(`include|\$\w+)\s*\(?\s*)?["<]([^"<>\n]+)[">]')
 _VARIABLE = re.compile(r"\$(?:(?:::)?env\((\w+)\)|\{(?:::)?(\w+(?:\(\w+\))?)\}|(?:::)?(\w+(?:\(\w+\))?)(?![\w(]))")
 _MARKED = re.compile("\1(\\w+)\1")
 _NOTED_VARIABLE = re.compile(r"\$\{(\w+)\}")
+_NOTED_VALUE = re.compile(r"\$\w+")
 _UNKNOWN = re.compile(r"\$\{\w+\}|\*")
 _INFO_SCRIPT = re.compile(r"\[\s*info\s+script\s*\]")
 _FILE_COMMAND = re.compile(r"\[\s*file\s+(dirname|normalize|join)\s+([^\[\]]*)\]")
@@ -351,6 +353,14 @@ class LastRun:
     def _find(self, name: str) -> str:
         return _place(name, self._obj_dir, self._work_dir)
 
+    def _now(self, name: str) -> str:
+        """The digest of what a note names: a file, or as $NAME the value that an environment variable had when this
+        process began. A value that a hook gives it follows from what is fingerprinted."""
+        if not _NOTED_VALUE.fullmatch(name):
+            return _digest(self._find(name))
+        value = fingerprints.tokenize_value(self._environ.get(name[1:]), self._all_roots)
+        return "" if value is None else hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
     def _change(self, note: Dict[str, Any]) -> Optional[str]:
         """
         The first file that is not as the run of note found it, in words, or None. A file that is new or gone may be
@@ -358,10 +368,10 @@ class LastRun:
         """
         for name, digest in note.get("read", {}).items():
             path = self._find(name)
-            now = _digest(path)
+            now = self._now(name)
             if now != digest and ((now and digest) or (note["ended"] and (now or name not in note["made"]))):
                 what = "has changed" if now and digest else "is new" if now else "is gone"
-                return f"{path} {what} since the last {self._prefix} run"
+                return f"{name if _NOTED_VALUE.fullmatch(name) else path} {what} since the last {self._prefix} run"
         return None
 
     def reason_to_run(self) -> Optional[str]:
@@ -460,6 +470,7 @@ class LastRun:
         files = _FilesNamed(self._run_dir, cwd, self._fingerprinted, {*rtl, *map(os.path.realpath, rtl)}, elaborated)
         files.add_command(args)
         self._writes |= files.written
+        variables = fingerprints.EnvReads()
         for name, use in files.names.items():
             path = _expand(name)
             real = os.path.realpath(path)
@@ -475,12 +486,14 @@ class LastRun:
             if new and real.startswith(self._obj_dir + os.sep):
                 # A hook of this run wrote it, so its text follows from what is fingerprinted.
                 continue
+            variables.file(path, self._prefix in ("drc", "lvs"))
             # The checkpoints of an earlier run hold what it read, until this one has finished.
             if self._read_earlier.get(noted) in (None, "", digest):
                 self._read_earlier.pop(noted, None)
             # Unless the scripts only read it, a file that a run may have made is an output.
             output = noted in self._made and (use == 0 or use & _WRITTEN)
             (self._perhaps_read if output else self._read).setdefault(noted, digest)
+        self._read.update((f"${name}", self._now(f"${name}")) for name in variables.all_names())
         self._ended = False
         self._save(finished=False)
         self._noted = True
@@ -498,7 +511,7 @@ class LastRun:
         self._ended = True
         for name, digest in list(read.items()):
             path = self._find(name)
-            now = _digest(path)
+            now = self._now(name)
             if now != digest:
                 self._made.add(name)
                 if not (now and digest) or os.path.realpath(path).startswith(self._real_run_dir + os.sep):

@@ -896,6 +896,143 @@ def _computing(what: str) -> Iterator[None]:
         raise FingerprintError(f"{what}: {type(e).__name__}: {e}") from e
 
 
+# Variables that say who or where somebody is, or that only steer a run.
+_PERSONAL_ENV_RE = re.compile(
+    r"_|SHLVL|HOME|USER|LOGNAME|GROUP|MAIL|PWD|OLDPWD|SHELL|PATH|PYTHONPATH|VIRTUAL_ENV|HOST|HOSTNAME|REMOTEHOST|"
+    r"TMP|TMPDIR|DISPLAY|TERM|LANG|LANGUAGE|LD_LIBRARY_PATH|MAKEFLAGS|MAKELEVEL|MAKEFILES|MFLAGS|MAKE_TERM(OUT|ERR)|"
+    r"JOB_ID|.*(LICENSE|_LIC_).*|.*(TOKEN|PASSWORD|SECRET)|"
+    r"(LC|HAMMER|SLEDGE\w*|AIRFLOW|SLURM|LSB|LSF|PBS|SGE|SSH|XDG|CONDA)_.*")
+_ENV_READ_RE = re.compile(rb"env[(\s\"'{]+(\w+)")
+_DECK_ENV_RES = (re.compile(rb"\$\{?(\w+)"), re.compile(rb"ENV(?:\[|\.fetch\()\s*[\"'](\w+)"),
+                 re.compile(rb"(?i)VARIABLE\s+\"?(\w+)\"?\s+ENVIRONMENT"))
+_CODE_ENV_KEY = rb"(?:\.copy\(\))?(?:\[|\.(?:get|pop|setdefault)\()\s*[\"']"
+_CODE_ENV_RES = (re.compile(rb"environ" + _CODE_ENV_KEY + rb"(\w+)[\"'](?!\s*\]\s*=[^=])"),
+                 re.compile(rb"[\"'](\w+)[\"']\s+(?:not\s+)?in\s+(?:\w+\.)?environ\b"),
+                 re.compile(rb"\$\{?([A-Z][A-Z0-9_]*)"))
+_CODE_ENV_USE_RE = re.compile(rb"environ as |getenv\(\s*[^\s\"']|expandvars|(?<!import )(?<!in )(?<!in os\.)environ\b"
+                              rb"(?!\.update|" + _CODE_ENV_KEY + rb")")
+_CODE_ENV_WORD_RE = re.compile(rb"[\"']([A-Z][A-Z0-9_]*)[\"']|\$\{?([A-Z][A-Z0-9_]*)")
+_WHOLE_ENV_RE = re.compile(rb"(?<![^\s\"'{>])\$(?:::)?env\((\w+)\)(?![^\s\"'};\]])")
+_DECK_WRITE_RE = re.compile(rb"(?i)\b(?:database|report|directory)[\s(\"']+\$\{?(\w+)")
+_TCL_WRITE_RE = re.compile(
+    rb"(?im)(?:^|[;{\"'])[ \t]*(?:(?:write|save|report|dump)\w*|(?:def|lef|rc|stream|oasis)_?out)\s"
+    rb"(?:[^\n;{}]|\{[^\n{}]*\})*|\bredirect\s+(?:-\w+\s+)*\S+|\bopen\s+\S+\s+\"?[wa]\+?\b|>+\s*\S+"
+    rb"|\s-(?:o|(?:out(?:put)?|report|log)(?:_?(?:file|dir))?)\s+\S+")
+_TCL_INPUT_RE = re.compile(rb"(?i)-(?:\w*map\w*|merge)\s+(?:\{[^{}]*\}|\S+)")
+_TCL_SET_RE = re.compile(rb"\bset\s+(\w+)\s+(?:[\"{]?(\$(?:::)?env\(\w+\))[\"}]?[ \t]*(?=$|[;\n}]))?")
+_CODE_ENV_VALUE = rb"[\w.]*env(?:iron)?(?:\.\w+)?[(\[]\s*[\"'](\w+)[\"'](?:\]|[^()\n]*\))"
+_CODE_WRITE_RE = re.compile(rb"\bopen\(\s*(?:" + _CODE_ENV_VALUE + rb"|(\w+)),\s*(?:mode\s*=\s*)?[\"'][wax]")
+_CODE_SET_RE = re.compile(rb"(?m)^[ \t]*(\w+)[ \t]*(?::[^=\n]*)?=(?:[ \t]*" + _CODE_ENV_VALUE +
+                          rb"[ \t]*(?:or\b.*|#.*)?$)?")
+
+
+class EnvReads:
+    """The environment variables that texts and files read, names the ones that are set."""
+
+    def __init__(self) -> None:
+        self.names: Set[str] = set()
+        self.unset: Set[str] = set()
+        self.files: Set[str] = set()
+        self.written: Set[str] = set()
+
+    def text(self, text: bytes, deck: bool = False, code: bool = False, files: bool = True) -> None:
+        """Adds what Tcl or SDC reads, with deck also a rule deck in another language and with code also Python. Where
+        Python works out a name or hands the environment on, each of its words in capitals counts as a name. Without
+        files the values alone count, not the files that they name."""
+        regexes = [_ENV_READ_RE, *(_DECK_ENV_RES if deck else ()), *(_CODE_ENV_RES if code else ())]
+        if code and _CODE_ENV_USE_RE.search(text):
+            regexes.append(_CODE_ENV_WORD_RE)
+        found = {match[match.lastindex or 1].decode() for regex in regexes for match in regex.finditer(text)}
+        self.unset |= found.difference(os.environ)
+        found.intersection_update(os.environ)
+        self.names |= found
+        if found and files:
+            self.files |= found
+            self.written |= {name.decode() for name in self._written(text, deck, code)}
+
+    @staticmethod
+    def _written(text: bytes, deck: bool, code: bool) -> Iterator[bytes]:
+        """The variables that are, as they are, the name of a file that a text writes."""
+        if deck:
+            yield from _DECK_WRITE_RE.findall(text)
+        for function in re.split(rb"(?m)^[ \t]*def ", text) if code else ():
+            held = dict(_CODE_SET_RE.findall(function))
+            yield from (name or held.get(variable, b"") for name, variable in _CODE_WRITE_RE.findall(function))
+        for variable, value in dict(_TCL_SET_RE.findall(text)).items():
+            if value:
+                text = re.sub(rb"\$\{?" + variable + rb"\b\}?", lambda _: value, text)
+        for line in text.splitlines():
+            for match in _TCL_WRITE_RE.finditer(line) if b"env(" in line else ():
+                yield from _WHOLE_ENV_RE.findall(_TCL_INPUT_RE.sub(b" ", match.group()))
+
+    def file(self, path: str, signoff: bool) -> None:
+        """Adds what a Tcl, SDC or Python file reads, and for DRC and LVS any other file that can be a rule deck."""
+        from hammer.vlsi.pd_store import COLLATERAL_EXTENSIONS
+        name = path.lower()
+        deck = not name.endswith((".tcl", ".sdc", ".xdc", ".upf", ".cpf", ".py"))
+        if deck and (not signoff or name.endswith(COLLATERAL_EXTENSIONS)) and not name.endswith((".sh", ".csh")):
+            return
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > CONTENT_HASH_LIMIT:
+                return
+            with open(path, "rb") as f:
+                text = f.read(1024)
+                if b"\0" in text:
+                    return
+                text += f.read()
+        except OSError:
+            return
+        self.text(text, deck, name.endswith(".py"))
+
+    def all_names(self) -> List[str]:
+        """The variables, also the ones that are not set, without those that say who or where somebody is."""
+        return sorted(name for name in self.names | self.unset if not _PERSONAL_ENV_RE.fullmatch(name))
+
+    def lines(self, signoff: bool, roots: Roots, memo: Optional[Dict[str, str]],
+              own_rundir: Optional[str]) -> List[str]:
+        """The value of each variable and the files that it names from the cwd or from the stage's run folder, with the
+        variables that those read. Files in the run folder itself, files that are written, and variables that say who or
+        where somebody is give no line, so two people with the same project get the same lines."""
+        own = _dir_prefixes(own_rundir)
+        done: Set[str] = set()
+        found: Set[str] = set()
+        while self.names - done:
+            name = min(self.names - done)
+            done.add(name)
+            if _PERSONAL_ENV_RE.fullmatch(name):
+                continue
+            value = os.environ[name]
+            found.add(f"env|{name}={tokenize_value(value, roots)}")
+            for part in {value, *re.split(r"[\s:,;]+", value)} if name in self.files - self.written else ():
+                for path in {part, os.path.join(own_rundir or "", part)}:
+                    if os.path.isfile(path) and not path.endswith(".log") and not _norm(path).startswith(own):
+                        found.add(file_line(_norm(path), roots, memo))
+                        self.file(path, signoff)
+        return sorted(found)
+
+
+def script_env_lines(db: Dict[str, Any], tech: Any, stage_tag: str, scopes: Mapping[str, Iterable[str]],
+                     config: Mapping[str, Iterable[str]], decks: Mapping[str, Iterable[str]], roots: Roots,
+                     memo: Dict[str, str], own_rundir: Optional[str]) -> List[str]:
+    """Lines for the environment variables that the settings, scripts and rule decks of a stage read. They belong to the
+    stage alone, because the action of another stage can have another environment."""
+    signoff = stage_tag in ("drc", "lvs")
+    mine = set(scopes[stage_tag])
+    other_decks = set(decks[NARROWED_SCOPE]) - mine
+    libraries = set(scopes[GLOBAL_SCOPE]) - set(config[GLOBAL_SCOPE]) - mine
+    reads = EnvReads()
+    for key, value in db.items():
+        if owner(key) in (GLOBAL_SCOPE, stage_tag):
+            reads.text("\n".join(text for text, _ in _strings(value, False)).encode("utf-8", "surrogatepass"))
+    rules = getattr(getattr(tech, "config", None), f"additional_{stage_tag}_text", None)
+    if isinstance(rules, str):
+        reads.text(rules.encode("utf-8", "surrogatepass"), deck=True)
+    for path, line in memo.items():
+        if line not in other_decks and not line.startswith("<HAMMER>/"):
+            reads.file(path, signoff and line not in libraries)
+    return reads.lines(signoff, roots, memo, own_rundir)
+
+
 def _own_rundir(driver: Any, cli: Any, stage_tag: str) -> Optional[str]:
     name = _ACTION_NAMES[stage_tag]
     chosen = getattr(cli, f"{name}_rundir", None) if cli is not None else None
@@ -947,6 +1084,10 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
         f"{tag}.collateral_fingerprint_sha256": digest_lines(scopes.get(tag, [])),
         f"{tag}.upstream_fingerprint_sha256": digest_lines(scopes.get(upstream_scope(tag), [])),
     }
+    with _computing("environment variables that settings and scripts read"):
+        env = script_env_lines(db, tech, tag, scopes, config, decks, roots, memo, own_rundir)
+        scopes[tag] = sorted({*scopes[tag], *env})
+        out[f"{tag}.collateral_fingerprint_sha256"] = digest_lines(scopes[tag])
     with _computing(f"{tag}.tool_fingerprint_sha256 ({tool or 'no tool'})"):
         out[f"{tag}.tool_fingerprint_sha256"] = code_fingerprints.tool_fingerprint(tool or None)
     with _computing(f"{tag}.hooks_fingerprint_sha256"):
