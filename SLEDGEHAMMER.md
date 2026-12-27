@@ -193,7 +193,8 @@ give make. Run it again when:
 Changing a value in a config, or editing RTL that is already listed, needs no
 `buildfile`. SRAMs are the exception: after a change to their list, or to the
 folder of their macros, delete `sram_generator-output.json` in the build folder
-and run `buildfile`. Until then every stage keeps the old SRAMs.
+and run `buildfile`. Until then every stage keeps the old SRAMs. Another exception
+is `power.inputs.activity_from` ([Faster power runs](#faster-power-runs)).
 
 ### Run stages
 
@@ -248,6 +249,30 @@ two places:
 - the tool's own log, such as `syn-rundir/genus.log` or `par-rundir/innovus.log`.
   After a rerun, open the newest one, such as `genus.log1`.
 - the stage's log on the web page, also kept under `hammer/logs/`
+
+### Faster power runs
+
+`power-par` first simulates the finished netlist, which is slow, and then Voltus
+does four kinds of analysis. If you only want the average power of what `sim-rtl`
+simulates, put this in the config that all stages get. Then, and also when you take
+it out again, delete `hammer.d` in the build folder and run `buildfile`:
+
+```yaml
+power.inputs.activity_from: "rtl"        # power-syn and power-par use sim-rtl
+power.voltus.analyses: ["average"]
+sim.inputs.saif.mode: "full"
+```
+
+On a small RISC-V CPU, a program of 440,000 cycles then took 1.5 minutes instead of
+12. The power came out 1 to 4% higher, depending on the program.
+
+`sim-rtl` must run with the clock period that the netlist is made for. The tests of
+`sim.tests.suites` record no activity. To measure such a program, set
+`sim.inputs.execute_sim: true` and put its flags into `sim.inputs.execution_flags`.
+
+Joules builds the design once. After that, `power-rtl` and `power-syn` with another
+program only measure its power. When something in the design changed, or with
+`--force`, they build it again.
 
 ### Two builds at once
 
