@@ -2436,7 +2436,9 @@ class CLIDriver:
                   file=sys.stderr)
             return 1
 
-        self.force_rerun = bool(args.get('force', False))
+        # make puts its one-letter options, such as B, into the first word of the MAKEFLAGS of what it starts.
+        make_options = "" if legacy_hammer.airflow_run_id() else os.environ.get("MAKEFLAGS", "").split(" ")[0]
+        self.force_rerun = bool(args.get('force', False)) or (make_options.isalpha() and "B" in make_options)
         self.force_local = bool(args.get('local', False))
         self.sim_tests = list(args.get('sim_tests') or [])
 
