@@ -6,8 +6,10 @@ from typing import List, Dict, Tuple
 
 import os
 import errno
+import re
 
 from hammer.vlsi import HammerFormalTool, HammerToolStep
+from hammer.vlsi.submit_command import output_file_visible
 from hammer.logging import HammerVLSILogging
 import hammer.tech as hammer_tech
 from hammer.common.cadence import CadenceTool
@@ -16,6 +18,10 @@ from hammer.common.cadence import CadenceTool
 # There is a minor performance hit with database operations vs. native language.
 
 class Conformal(HammerFormalTool, CadenceTool):
+
+    _compares_designs = False
+    _conformal_exit_status = 0
+    _conformal_passed = True
 
     def tool_config_prefix(self) -> str:
         return "formal.conformal"
@@ -157,6 +163,11 @@ class Conformal(HammerFormalTool, CadenceTool):
         ]
         return self.make_steps_from_methods(steps)
 
+    @property
+    def language(self) -> str:
+        """The option that reads SystemVerilog; its variant with assertions needs more than an L license."""
+        return "-systemverilog" if self.get_setting("formal.conformal.license") == "L" else "-sva"
+
     def setup_designs(self) -> bool:
         """ Setup the designs """
         append = self.append
@@ -168,6 +179,13 @@ class Conformal(HammerFormalTool, CadenceTool):
         max_threads = min(self.get_setting("vlsi.core.max_threads"), 16)
         append(f"set_parallel_option -threads 1,{max_threads}")
 
+        # Genus ties nets that nothing drives to 0 and leaves out registers that never change.
+        append("set_undriven_signal 0 -golden")
+        append("set_flatten_model -seq_constant")
+        if self.get_setting("formal.conformal.license") == "L":
+            # The larger licenses find this out by themselves.
+            append("set_flatten_model -gated_clock")
+
         # Read libraries (macros, stdcells)
         # TODO: support VHDL + Liberty. For now, -sva = SystemVerilog w/ assertion support.
         lib_v_files = self.technology.read_libs(
@@ -176,16 +194,36 @@ class Conformal(HammerFormalTool, CadenceTool):
         lib_v_files.extend(self.technology.read_libs(
                 [hammer_tech.filters.verilog_sim_filter],
                 hammer_tech.HammerTechnologyUtils.to_plain_item))
-        append(f"read_library {' '.join(lib_v_files)} -sva -bboxsolver -both")
+        # An SRAM is compared by its pins, not by the contents of its simulation model.
+        srams = sorted({lib.name for lib in self.technology.get_available_libraries()
+                        if lib.name and any(provided.lib_type == "sram" for provided in lib.provides or [])})
+        if srams:
+            append(f"add_notranslate_modules {' '.join(srams)} -library -both")
+        chosen = [line for line in "\n".join(self.output).splitlines()
+                  if re.match(r"\s*set_(undefined_cell|rule_handling)\b", line)]
+        # Simulation models of analog cells may hold real variables or unknown pins: such cells become black boxes.
+        append("set_rule_handling RTL7.21 HRC3.3 -warning")
+        # A library file may use modules of a file that is read after it.
+        append("set_undefined_cell black_box -both")
+        # In one command, a file of plain gates would make Conformal read the files after it as Verilog 1995 too.
+        for index, lib_v_file in enumerate(lib_v_files):
+            append(f"read_library {lib_v_file} {self.language} -bboxsolver -both{' -append' if index else ''}")
+        append("set_undefined_cell error -both")
+        append("set_rule_handling RTL7.21 HRC3.3 -error")
+        # For the designs, what a hook has chosen before counts again.
+        for command in chosen:
+            append(command)
 
         # Read designs
         valid_exts = [".v", ".v.gz", ".sv", ".sv.gz"]
         if not self.check_input_files(valid_exts) or not self.check_reference_files(valid_exts):
             return False
+        # A memory model of the test bench among the sources may be larger than Conformal accepts.
+        append("set_rule_handling RTL17 -warning")
         golden_files = list(map(lambda name: os.path.join(os.getcwd(), name), self.reference_files))
-        append(f"read_design {' '.join(golden_files)} -sva -golden")
+        append(f"read_design {' '.join(golden_files)} {self.language} -golden")
         revised_files = list(map(lambda name: os.path.join(os.getcwd(), name), self.input_files))
-        append(f"read_design {' '.join(revised_files)} -sva -revised")
+        append(f"read_design {' '.join(revised_files)} {self.language} -revised")
 
         # Set top module
         append(f"set_root_module {self.top_module} -both")
@@ -206,7 +244,7 @@ class Conformal(HammerFormalTool, CadenceTool):
         if self.get_setting("formal.conformal.license") == "L":
             append("report_black_box")
             append("set_system_mode lec")
-            append("add_compare_point -all")
+            append("add_compared_points -all")
             append("compare")
             append("report_compare_data")
         else:
@@ -217,7 +255,44 @@ class Conformal(HammerFormalTool, CadenceTool):
             append("set_system_mode lec")
 
         append("report_statistics")
+        self._compares_designs = True
 
+        return True
+
+    @property
+    def results_file(self) -> str:
+        return os.path.join(self.run_dir, "formal_results.rpt")
+
+    def handle_errors(self, output: str, code: int) -> bool:
+        self._conformal_exit_status = code
+        return False
+
+    def fill_outputs(self) -> bool:
+        return self._conformal_passed
+
+    def check_results(self) -> bool:
+        """Whether the comparison proved the designs equivalent: Conformal exits with 0 for different designs too."""
+        if not (os.path.isfile(self.results_file)
+                or self._conformal_exit_status == 0 and output_file_visible(self.results_file, self.logger)):
+            self.logger.error(f"Conformal stopped before it had compared the designs (exit status "
+                              f"{self._conformal_exit_status}), see the messages above. If it did not start at all, "
+                              f"choose another release with formal.conformal.version.")
+            return False
+        with open(self.results_file, errors="replace") as f:
+            results = f.read()
+        points = re.findall(r"^ *(Non-equivalent|Abort|Not-compared) +(\d+)", results, re.M)
+        verdicts = re.findall(r"^Hierarchical compare *: *(\S.*?) *$", results, re.M)
+        unproven = [f"{count} {state}" for state, count in points] or [v for v in verdicts if v != "Equivalent"]
+        if self.get_setting("formal.conformal.license") != "L" and not verdicts:
+            unproven.append("no verdict about the blocks")
+        outputs = re.search(r"^Primary outputs +(\d+) +\d+ *\n(?: +Mapped +(\d+))?", results, re.M)
+        if outputs and int(outputs.group(1)) > int(outputs.group(2) or 0):
+            unproven.append(f"{int(outputs.group(1)) - int(outputs.group(2) or 0)} missing outputs")
+        if unproven or not re.search(r"^ *Equivalent +\d+", results, re.M):
+            self.logger.error(f"Conformal did not prove the designs equivalent "
+                              f"({', '.join(unproven) or 'nothing was compared'}), see {self.results_file}")
+            return False
+        self.logger.info(f"Conformal proved the designs equivalent, see {self.results_file}")
         return True
 
     def generate_open_checkpoint(self) -> bool:
@@ -244,6 +319,12 @@ class Conformal(HammerFormalTool, CadenceTool):
         return True
 
     def run_conformal(self) -> bool:
+        # The hooks after the comparison may have finished it.
+        if self._compares_designs:
+            self.append(f"report_statistics > {self.results_file}")
+            if self.get_setting("formal.conformal.license") != "L":
+                self.append(f"report_hier_compare_result -all >> {self.results_file}")
+
         # Quit
         self.append("exit")
 
@@ -269,6 +350,9 @@ class Conformal(HammerFormalTool, CadenceTool):
         # TODO: think of a more elegant way to do this?
         HammerVLSILogging.enable_colour = False
         HammerVLSILogging.enable_tag = False
+        if os.path.exists(self.results_file):
+            os.remove(self.results_file)
+        self._conformal_exit_status = 0
         self.run_executable(args, cwd=self.run_dir)
         # TODO: check for errors and deal with them
         # According to user guide:
@@ -284,7 +368,8 @@ class Conformal(HammerFormalTool, CadenceTool):
         HammerVLSILogging.enable_tag = True
 
         # TODO: check that formal run was successful
-
-        return True
+        if self._compares_designs:
+            self._conformal_passed = self.check_results()
+        return self._conformal_passed
 
 tool = Conformal
