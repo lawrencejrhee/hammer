@@ -260,7 +260,7 @@ class SKY130Tech(HammerTechnology):
                 LVSDeck(
                     tool_name="calibre",
                     deck_name="calibre_lvs",
-                    path="$SKY130_NDA/s8/V2.0.1/LVS/Calibre/lvsRules_s8",
+                    path="cache/lvsControlFile_s8",
                 ),
                 LVSDeck(
                     tool_name="pegasus",
@@ -723,7 +723,6 @@ class SKY130Tech(HammerTechnology):
             self.setup_io_lefs()
         else:
             self.logger.warning("sky130A has no libs.ref/sky130_fd_io: IO cells are unavailable")
-        # self.setup_calibre_lvs_deck()
         self.setup_hvl_ls_lef()
         self.logger.info('Loaded Sky130 Tech')
 
@@ -1462,37 +1461,25 @@ class SKY130Tech(HammerTechnology):
         _write_cache_file(cache_path, "".join(out))
         return True
     
-    def setup_calibre_lvs_deck(self) -> bool:
-        # Remove conflicting specification statements found in PDK LVS decks
-        pattern = ".*({}).*\n".format("|".join(LVS_DECK_SCRUB_LINES))
-        matcher = re.compile(pattern)
+    def get_drc_decks_for_tool(self, tool_name: str) -> List[DRCDeck]:
+        return self._find_decks("drc", [deck for deck in self.config.drc_decks or [] if deck.tool_name == tool_name])
 
-        source_paths = self.get_setting("technology.sky130.lvs_deck_sources")
-        lvs_decks = self.config.lvs_decks
-        if not lvs_decks:
-            return True
-        for i, deck in enumerate(lvs_decks):
-            if deck.tool_name != "calibre":
+    def get_lvs_decks_for_tool(self, tool_name: str) -> List[LVSDeck]:
+        return self._find_decks("lvs", [deck for deck in self.config.lvs_decks or [] if deck.tool_name == tool_name])
+
+    def _find_decks(self, kind: str, decks: List) -> List:
+        """ Use the newest deck of the folder when the configured one is missing: each release has its own names. """
+        configured_path = self.get_setting(f"technology.sky130.{kind}_deck")
+        for deck in decks:
+            deck.path = self.prepend_dir_path(deck.path)
+            if deck.path != configured_path or os.path.isfile(configured_path):
                 continue
-            try:
-                source_path = Path(source_paths[i])
-            except IndexError:
-                self.logger.error(
-                    "No corresponding source for LVS deck {}".format(deck)
-                )
-                continue
-            if not source_path.exists():
-                raise FileNotFoundError(f"LVS deck not found: {source_path}")
-            cache_tech_dir_path = Path(self.cache_dir)
-            dest_path = os.path.join(cache_tech_dir_path, os.path.basename(deck.path))
-            with open(source_path, "r") as sf:
-                with open(dest_path, "w") as df:
-                    self.logger.info(
-                        "Modifying LVS deck: {} -> {}".format(source_path, dest_path)
-                    )
-                    df.write(matcher.sub("", sf.read()))
-                    df.write(LVS_DECK_INSERT_LINES)
-        return True
+            found = sorted(filter(os.path.isfile, Path(configured_path).parent.glob(f"*.{kind}.*pvl")),
+                           key=lambda path: ([int(number) for number in re.findall(r"\d+", path.name)], path.name))
+            if found:
+                self.logger.info(f"There is no {configured_path}, using {found[-1]}")
+                deck.path = str(found[-1])
+        return decks
 
     def get_tech_power_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {}
@@ -1567,7 +1554,7 @@ class SKY130Tech(HammerTechnology):
 
     def get_tech_drc_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         calibre_hooks = []
-        pegasus_hooks = []
+        pegasus_hooks = [HammerTool.make_pre_insertion_hook("generate_drc_ctl_file", pegasus_check_deck)]
         if self.get_setting("technology.sky130.drc_blackbox_srams"):
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
@@ -1597,8 +1584,8 @@ class SKY130Tech(HammerTechnology):
         return hooks.get(tool_name, [])
 
     def get_tech_lvs_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
-        calibre_hooks = []
-        pegasus_hooks = []
+        calibre_hooks = [HammerTool.make_post_insertion_hook("generate_lvs_run_file", setup_calibre_lvs_deck)]
+        pegasus_hooks = [HammerTool.make_pre_insertion_hook("generate_lvs_ctl_file", pegasus_check_deck)]
         if self.use_sram22:
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
@@ -2229,6 +2216,38 @@ LVS_DECK_SCRUB_LINES = [
     "ERC",
     "LVS REPORT",
 ]
+
+
+def setup_calibre_lvs_deck(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Modify Calibre LVS deck for LVS only"
+    dest_path = os.path.join(ht.technology.cache_dir, "lvsControlFile_s8")
+    if dest_path not in [deck.path for deck in ht.get_lvs_decks()]:
+        return True
+    source_paths = ht.get_setting("technology.sky130.lvs_deck_sources") or []
+    try:
+        deck = Path(source_paths[0]).read_text(errors="replace")
+    except (IndexError, OSError):
+        ht.logger.error(f"There is no Calibre LVS deck {source_paths}: set technology.sky130.lvs_deck_sources")
+        return False
+    ht.logger.info(f"Modifying LVS deck: {source_paths[0]} -> {dest_path}")
+    # Remove conflicting specification statements found in PDK LVS decks
+    pattern = ".*({}).*\n".format("|".join(LVS_DECK_SCRUB_LINES))
+    _write_cache_file(dest_path, re.sub(pattern, "", deck) + LVS_DECK_INSERT_LINES)
+    return True
+
+
+def pegasus_check_deck(ht: HammerTool) -> bool:
+    assert isinstance(ht, (HammerDRCTool, HammerLVSTool)), "Check the Pegasus deck only for DRC and LVS"
+    kind = "drc" if isinstance(ht, HammerDRCTool) else "lvs"
+    key = f"technology.sky130.{kind}_deck"
+    configured_path = ht.get_setting(key)
+    decks = ht.get_drc_decks() if isinstance(ht, HammerDRCTool) else ht.get_lvs_decks()
+    if configured_path in [deck.path for deck in decks] and not os.path.isfile(configured_path):
+        ht.logger.error(f"There is no Pegasus {kind.upper()} deck in {os.path.dirname(configured_path)}: set {key}, "
+                        "or technology.sky130.sky130_cds to the Cadence PDK")
+        return False
+    return True
+
 
 def _cache_tmp_path(dest: Path) -> Path:
     return dest.with_name(f"{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")

@@ -27,7 +27,7 @@ def _control_file(tmp_path, project):
     db = _database(project)
     tech = sky130.SKY130Tech()
     tech.set_database(db)
-    hooks = tech.get_tech_drc_hooks("pegasus")
+    hooks = [hook for hook in tech.get_tech_drc_hooks("pegasus") if hook.step.name != "pegasus_check_deck"]
     ctl = tmp_path / "pegasusdrcctl"
     ctl.write_text("// control file\n")
     tool = _DRC(db, str(ctl))

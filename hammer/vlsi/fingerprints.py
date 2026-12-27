@@ -652,7 +652,8 @@ def deck_lines(tech: Any, db: Dict[str, Any], stage_tag: Optional[str] = None, r
     """Lines for the selected tools' rule decks and the tech gds map, keyed by scope.
 
     DRC decks go to 'drc', and also to 'lvs' when netgen LVS loads the DRC deck as its magic tech
-    file (drc.magic.rcfile unset); LVS decks go to 'lvs'. Each deck brings the files beside it,
+    file (drc.magic.rcfile unset); LVS decks go to 'lvs', but Calibre LVS makes the ones in the tech
+    cache from the technology's lvs_deck_sources, which count instead. Each deck brings the files beside it,
     magic DRC brings the files beside its rcfile, and the tech's additional DRC or LVS text brings
     the absolute paths inside it. The tech gds map goes to 'par' unless par.inputs.gds_map_mode
     is manual or empty. 'vlsi.narrowed' holds the deck files themselves, for merge_scopes to drop
@@ -670,6 +671,11 @@ def deck_lines(tech: Any, db: Dict[str, Any], stage_tag: Optional[str] = None, r
     decks = {"drc": _decks(tech, "drc", (drc_tool,)), "lvs": _decks(tech, "lvs", (lvs_tool,))}
     if lvs_tool == "netgen" and not db.get("drc.magic.rcfile"):
         decks["lvs"] += _decks(tech, "drc", (drc_tool, str(db.get("vlsi.core.drc_tool") or "")))
+    tech_name = str(db.get("vlsi.core.technology") or "").split(".")[-1]
+    sources = [path for path in _string_list(db.get(f"technology.{tech_name}.lvs_deck_sources")) if path]
+    if lvs_tool == "calibre" and sources:
+        decks["lvs"] = [deck for deck in decks["lvs"] if os.path.dirname(deck[1] or "") != tech.cache_dir]
+        decks["lvs"] += [(path, path) for path in sources]
     found[NARROWED_SCOPE].update(file_line(path, roots, memo)
                                  for scope_decks in decks.values() for _, path in scope_decks if path is not None)
     for scope in ("drc", "lvs"):
