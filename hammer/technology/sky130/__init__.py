@@ -652,8 +652,10 @@ class SKY130Tech(HammerTechnology):
                         libs.append(lib_entry)
                         
                     # add ef_io cell's lef files (one time is enough since this isn't specific to the particular gds)
+                    analog_pads = os.path.join(io_library_base_path, "spice", "sky130_ef_io__analog.spice")
                     lib_entry = Library(
                         lef_file="cache/sky130_ef_io.lef",
+                        spice_file=analog_pads if os.path.exists(analog_pads) else None,
                         provides=[Provide(lib_type="iocell", vt="RVT")],
                     )
                     libs.append(lib_entry)
