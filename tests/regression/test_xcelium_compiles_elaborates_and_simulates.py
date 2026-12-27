@@ -75,7 +75,7 @@ def test_the_stage_fails_at_the_step_that_xrun_fails(tmp_path, capfd, step, ran)
     assert "xrun failed in" in capfd.readouterr().out
 
 
-DUMP = "dumpsaif -output ucli.saif -overwrite -scope bench.dut"
+DUMP = "dumpsaif -output ucli.saif -overwrite -hierarchy -scope bench.dut"
 
 
 @pytest.mark.parametrize("start, begin", [
@@ -123,9 +123,9 @@ def _tcl(calls):
 
 
 @pytest.mark.parametrize("saif, dump", [
-    ({"mode": "full"}, "dumpsaif -output ucli.saif -overwrite -scope bench.dut"),
+    ({"mode": "full"}, "dumpsaif -output ucli.saif -overwrite -hierarchy -scope bench.dut"),
     ({"mode": "trigger_raw", "start_trigger_raw": "-on go", "end_trigger_raw": "-off stop"},
-     "dumpsaif -output ucli.saif -overwrite -scope bench.dut -on go -off stop"),
+     "dumpsaif -output ucli.saif -overwrite -hierarchy -scope bench.dut -on go -off stop"),
 ])
 @pytest.mark.parametrize("compression", [False, True])
 def test_the_script_opens_the_dumps_before_the_run_and_closes_them_after_it(tmp_path, saif, dump, compression) -> None:

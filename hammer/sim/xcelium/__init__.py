@@ -331,18 +331,18 @@ class xcelium(HammerSimTool, CadenceTool):
         assert saif_end_time
         stime = TimeValue(saif_start_time)
         etime = TimeValue(saif_end_time)
-        dump = f"dumpsaif -output ucli.saif -overwrite -scope {prefix}"
+        dump = f"dumpsaif -output ucli.saif -overwrite -hierarchy -scope {prefix}"
         at = "stop -create -time {}ns -absolute -continue -execute {{{}}}"
         start = stime.value_in_units("ns")
         saif_args = "\n".join([
           at.format(start, dump) if start > 0 else dump,
           at.format(etime.value_in_units("ns"), "dumpsaif -end; set ::saif_ended 1")])
       elif saif_opts["mode"] == "full":
-        saif_args = saif_args + f"dumpsaif -output ucli.saif -overwrite -scope {prefix}"
+        saif_args = saif_args + f"dumpsaif -output ucli.saif -overwrite -hierarchy -scope {prefix}"
       elif saif_opts["mode"] == "trigger_raw":
         assert saif_start_trigger_raw
         assert saif_end_trigger_raw
-        saif_args = saif_args + f"dumpsaif -output ucli.saif -overwrite -scope {prefix} {saif_start_trigger_raw} {saif_end_trigger_raw}"
+        saif_args = saif_args + f"dumpsaif -output ucli.saif -overwrite -hierarchy -scope {prefix} {saif_start_trigger_raw} {saif_end_trigger_raw}"
     return saif_args
 
   # Creates a tcl driver for simulation.
