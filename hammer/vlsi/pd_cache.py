@@ -192,9 +192,10 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
         return run_fn()
     try:
         from hammer.vlsi import substep_resume
-        if not (substep_resume.is_enabled(driver) and substep_resume._db_enabled(driver)):
-            return run_fn()
+        streams = substep_resume.is_enabled(driver) and substep_resume._db_enabled(driver)
     except Exception:
+        streams = False
+    if not streams:
         return run_fn()
 
     import threading
