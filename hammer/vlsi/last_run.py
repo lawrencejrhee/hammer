@@ -711,6 +711,12 @@ class LastRun:
             self._driver.log.warning(f"{self._failure}, so {self._prefix} is not recorded as done and the next call "
                                      "runs it again.")
             self._driver.database.revert_rerun(stage=self._prefix, filename=self._record)
+            # With an old time the first file leaves the next call the checkpoints of this run, and the second one makes
+            # make run the stage again.
+            outputs = ["output", "output-full"][:2 if self._unwritten else 1] if self._prefix in ("syn", "par") else []
+            for name in outputs:
+                with contextlib.suppress(OSError):
+                    os.utime(os.path.join(self._run_dir, f"{self._prefix}-{name}.json"), (86400, 86400))
             return
 
         def finish() -> None:

@@ -571,7 +571,8 @@ def _rebase_restored_scripts(rundir_path: Path, rewrite: Callable[[str], str],
 
 
 def _rebase_restored_paths(rundir_path: Path, output_filename: str,
-                           info=None, stored_name: Optional[str] = None, warn=None) -> int:
+                           info=None, stored_name: Optional[str] = None, warn=None,
+                           work_dir_moves: bool = True) -> int:
     """Point a restored rundir's json outputs at the dir it was restored into.
 
     A blob stored from one build dir carries that dir's absolute paths in its
@@ -584,8 +585,8 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
     current obj_dir, and the stored rundir to this one, in every top-level
     json of the rundir. Paths into the working directory the blob was stored
     from (the RTL and configs a partner pulled into a directory of their own)
-    are pointed at the current working directory the same way. Returns the
-    number of files changed. When the paths
+    are pointed at the current working directory the same way, unless
+    work_dir_moves is False. Returns the number of files changed. When the paths
     cannot be rewritten, or a rundir restored under a new name is a symlink,
     holds a symlinked top-level json or has no path under its stored name, it
     removes the output json (or the symlinked rundir itself) and raises, so
@@ -616,7 +617,7 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
         orig = max(prefixes, key=prefixes.get) if prefixes else None
         same_dir = orig is None or orig == new_dir or os.path.realpath(orig) == os.path.realpath(new_dir)
         obj_moves = not (same_dir and stored == name)
-        orig_work = _stored_work_dir(rundir_path, orig, new_dir)
+        orig_work = _stored_work_dir(rundir_path, orig, new_dir) if work_dir_moves else None
         cwd = _current_dir()
         work_moves = (orig_work is not None and cwd is not None
                       and os.path.realpath(orig_work) != os.path.realpath(cwd))
@@ -664,6 +665,18 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
         except OSError:
             pass
         raise RuntimeError(f"cannot point the restored paths at {rundir_path}: {e}") from e
+
+
+def rebase_moved_paths(rundir_path: Path, output_filename: str, log: Any) -> None:
+    """Point the jsons and scripts of a rundir at it when its output json names it only in another place, as after its
+    project was copied or moved. Paths out of the build dir stay, as the stage was given them now too."""
+    text = (rundir_path / output_filename).read_text()
+    named = set(re.findall(r'"((?:/[^"/]+)+)/' + re.escape(rundir_path.name) + "/", text))
+    parent = str(rundir_path.parent)
+    if named and not named & {json.dumps(place)[1:-1] for place in (parent, os.path.realpath(parent))}:
+        _rebase_restored_paths(rundir_path, output_filename, warn=log.warning, work_dir_moves=False,
+                               info=lambda _: log.info(f"{rundir_path} was made in another place, so the paths in its "
+                                                       "files now name this one."))
 
 
 def cache_or_run(

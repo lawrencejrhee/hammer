@@ -1046,6 +1046,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     self._mark_blocks_above(driver)
+                    self._write_outputs(driver, driver.syn_tool.run_dir, "syn", output)
                     last_run.commit(output)
                     substep_resume.clear_checkpoint_db(driver, "synthesis", rundir=driver.syn_tool.run_dir)
                     if resume_plan is not None and tool_ran:
@@ -1061,9 +1062,6 @@ class CLIDriver:
                                 enabled=resume_ledger)
                         except Exception:
                             pass
-                    dump_config_to_json_file(os.path.join(driver.syn_tool.run_dir, "syn-output.json"), output)
-                    dump_config_to_json_file(os.path.join(driver.syn_tool.run_dir, "syn-output-full.json"),
-                                            self.get_full_config(driver, output))
                     if driver.dump_history:
                         dump_config_to_yaml_file(os.path.join(driver.syn_tool.run_dir, "syn-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
@@ -1210,6 +1208,7 @@ class CLIDriver:
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
                     self._mark_blocks_above(driver)
+                    self._write_outputs(driver, driver.par_tool.run_dir, "par", output)
                     last_run.commit(output)
                     substep_resume.clear_checkpoint_db(driver, "par", rundir=driver.par_tool.run_dir)
                     if par_resume_plan is not None and par_tool_ran:
@@ -1223,9 +1222,6 @@ class CLIDriver:
                                 enabled=par_resume_ledger)
                         except Exception:
                             pass
-                    dump_config_to_json_file(os.path.join(driver.par_tool.run_dir, "par-output.json"), output)
-                    dump_config_to_json_file(os.path.join(driver.par_tool.run_dir, "par-output-full.json"),
-                                            self.get_full_config(driver, output))
                     if driver.dump_history:
                         dump_config_to_yaml_file(os.path.join(driver.par_tool.run_dir, "par-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
@@ -1270,11 +1266,9 @@ class CLIDriver:
                         return self._leave_unfinished(driver, "drc", driver.drc_tool.run_dir, output,
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
+                    self._write_outputs(driver, driver.drc_tool.run_dir, "drc", output)
                     if not legacy:
                         last_run.commit(output)
-                    dump_config_to_json_file(os.path.join(driver.drc_tool.run_dir, "drc-output.json"), output)
-                    dump_config_to_json_file(os.path.join(driver.drc_tool.run_dir, "drc-output-full.json"),
-                                            self.get_full_config(driver, output))
                     if driver.dump_history:
                         dump_config_to_yaml_file(os.path.join(driver.drc_tool.run_dir, "drc-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
@@ -1357,11 +1351,9 @@ class CLIDriver:
                         return self._leave_unfinished(driver, "lvs", driver.lvs_tool.run_dir, output,
                                                       post_run_func_checked, key_history)
                     post_run_func_checked(driver)
+                    self._write_outputs(driver, driver.lvs_tool.run_dir, "lvs", output)
                     if not legacy:
                         last_run.commit(output)
-                    dump_config_to_json_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output.json"), output)
-                    dump_config_to_json_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output-full.json"),
-                                            self.get_full_config(driver, output))
                     if driver.dump_history:
                         dump_config_to_yaml_file(os.path.join(driver.lvs_tool.run_dir, "lvs-output-history.yml"),
                                                 add_key_history(self.get_full_config(driver, output), key_history))
@@ -2127,6 +2119,21 @@ class CLIDriver:
             above += [b for b in self._blocks_above.get(block, []) if b not in above]
             driver.database.mark_from_stage("syn", dependency_record(driver.obj_dir, block))
 
+    def _write_outputs(self, driver: HammerDriver, run_dir: str, prefix: str, output: dict) -> None:
+        """Write the output files of a finished stage. This comes before its record says that it is done, so that a skip
+        never hands on those of an older run."""
+        for name, config in ((f"{prefix}-output.json", output),
+                             (f"{prefix}-output-full.json", self.get_full_config(driver, output))):
+            # On a full disk the older file stays as it is.
+            path = os.path.join(run_dir, name)
+            part = f"{path}.{os.getpid()}.part"
+            try:
+                dump_config_to_json_file(part, config)
+                os.replace(part, path)
+            finally:
+                if os.path.exists(part):
+                    os.unlink(part)
+
     def _skip_path_output(self, driver: HammerDriver, stage_tag: str, run_dir: str, prefix: str,
                           post_run: Callable[[HammerDriver], None], restore: bool = True) -> Optional[dict]:
         """
@@ -2137,7 +2144,7 @@ class CLIDriver:
         or unreadable.
         restore=False skips the cache lookup, for stages the PD cache never stores (drc, lvs).
         """
-        from hammer.vlsi.pd_cache import try_restore_from_cache
+        from hammer.vlsi.pd_cache import rebase_moved_paths, try_restore_from_cache
         output_name = f"{prefix}-output.json"
         last_run = LastRun(driver, prefix, run_dir, dependency_record(driver.obj_dir, self._block))
         reason = last_run.reason_to_run()
@@ -2153,6 +2160,7 @@ class CLIDriver:
             driver.log.warning(f"{prefix} is unchanged, but {output_name} is missing{copy}; running {prefix}.")
             return None
         try:
+            rebase_moved_paths(Path(run_dir), output_name, driver.log)
             with open(output_path, "r") as f:
                 output = json.load(f)
         except Exception as e:
