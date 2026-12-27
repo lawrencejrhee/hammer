@@ -27,8 +27,8 @@ technology.sky130:
 
   # RAM paths
   sram22_sky130_macros: Optional[str]
-  # OpenRAM (no longer supported by the SRAM compiler)
-  openram_lib: str
+  # OpenRAM
+  openram_lib: Optional[str]
   # DFFRAM currently not supported
   dffram_lib:  Optional[str]
 

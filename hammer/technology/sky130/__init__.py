@@ -106,7 +106,7 @@ class SKY130Tech(HammerTechnology):
         
         # Use SRAM22, only when the macros are installed
         self.use_sram22 = bool(SRAM22) and os.path.exists(SRAM22)
-        if self.use_sram22:
+        if self.use_sram22 and os.path.isfile(os.path.join(SRAM22, "sram22.spice")):
             libs += [
                 Library(
                     spice_file=os.path.join(SRAM22, "sram22.spice"),
@@ -1628,15 +1628,27 @@ class SKY130Tech(HammerTechnology):
 
 # =============================================================================================
 
+    @staticmethod
+    def openram_sram_names() -> List[str]:
+        """ Return a list of cell-names of the OpenRAM SRAMs (that we'll use). """
+        return [
+            "sky130_sram_1kbyte_1rw1r_32x256_8",
+            "sky130_sram_1kbyte_1rw1r_8x1024_8",
+            "sky130_sram_2kbyte_1rw1r_32x512_8"
+        ]
+
     # TODO(jimfang) these 2 are so hacked up...
     @staticmethod
     def sky130_sram_names() -> List[str]:
         sky130_sram_names = []
-        sram_cache_json = importlib.resources.files("hammer.technology.sky130").joinpath("sram-cache.json").read_text()
-        dl = json.loads(sram_cache_json)
-        for d in dl:
-            sky130_sram_names.append(d['name'])
-        return sky130_sram_names
+        for sram_cache in ("sram-cache.json", "extra/sram22/sram-cache.json"):
+            sram_cache_json = importlib.resources.files("hammer.technology.sky130").joinpath(sram_cache).read_text()
+            dl = json.loads(sram_cache_json)
+            for d in dl:
+                if d['name'] not in sky130_sram_names:
+                    sky130_sram_names.append(d['name'])
+        # Some checkouts also have these three, which neither list describes
+        return sky130_sram_names + ["sram22_4096x8m8w1", "sram22_4096x8m8w8", "sram22_4096x32m8w8"]
 
     @staticmethod
     def sky130_sram_primitive_names(

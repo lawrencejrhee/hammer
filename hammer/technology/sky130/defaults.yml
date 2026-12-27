@@ -39,7 +39,9 @@ technology.sky130:
   # sram22_sky130_macros: "/path/to/sram22_sky130_macros"  # SRAM path
   # # /path/to/sram22_sky130_macros
   # # Sram22
+  # sram-cache.json lists its macros, extra/sram22/sram-cache.json those of a checkout from 2024 (no ce and rstb pins).
   
+  openram_lib: null # OPTIONAL: checkout of github.com/efabless/sky130_sram_macros
   # openram_lib: "/path/to/sky130_sram_macros" # RAM paths
   # # OpenRAM
   
