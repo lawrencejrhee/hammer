@@ -1,10 +1,12 @@
 from functools import reduce
-from typing import List, Optional, Dict, Any, Callable
+from typing import List, Optional, Dict, Any, Callable, Set
+import gzip
 import os
 import re
 import json
 import copy
 import inspect
+import zlib
 
 from hammer.vlsi import HammerTool, HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, ILMStruct
 from hammer.vlsi.constraints import MMMCCorner, MMMCCornerType
@@ -12,13 +14,52 @@ from hammer.utils import optional_map, add_dicts, reduce_list_str, add_lists
 import hammer.tech as hammer_tech
 
 
-def _sdc_defines_clocks(path: str) -> bool:
-    """Whether an SDC file creates any clocks."""
-    try:
-        with open(path) as f:
-            return re.search(r"^\s*create_(generated_)?clock\b", f.read(), re.M) is not None
-    except OSError:
-        return False
+_SDC_COMMENT = re.compile(r"(?:^|;)\s*#.*")
+_SDC_START = r"(?:^|[;{\[\"]|\beval\s)\s*"
+_SDC_CLOCK = re.compile(_SDC_START + r"create_(?:generated_)?clock\b")
+_SDC_SOURCE = re.compile(_SDC_START + r"(?:source|read_sdc)\s+(?:-\w+\s+)*[\"{]?([^\"{}\];\s][^\"{}\];]*)")
+
+
+def _find_sdc(name: str, folders: List[str]) -> Optional[str]:
+    paths = (os.path.join(folder, name) for folder in folders)
+    return next((path for path in paths if os.path.exists(path) and not os.path.isdir(path)), None)
+
+
+def _sdc_defines_clocks(sdc: str, run_dir: str) -> Optional[bool]:
+    """Whether an SDC file, or a file that it sources, creates clocks. None if one of them cannot be found or read."""
+    todo = [_find_sdc(sdc, [run_dir, ""])]  # type: List[Optional[str]]
+    done = set()  # type: Set[str]
+    answer = False  # type: Optional[bool]
+    while todo:
+        path = todo.pop()
+        if path is None:
+            answer = None
+            continue
+        if os.path.realpath(path) in done:
+            continue
+        done.add(os.path.realpath(path))
+        try:
+            with open(path, "rb") as f:
+                zipped = f.read(2) == b"\x1f\x8b"
+            with (gzip.open if zipped else open)(path, "rt", encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read().replace("\\\n", " ")
+        except (OSError, EOFError, zlib.error):
+            answer = None
+            continue
+        for line in text.split("\n"):
+            line = _SDC_COMMENT.sub("", line)
+            if _SDC_CLOCK.search(line):
+                return True
+            for name in _SDC_SOURCE.findall(line):
+                # Options and their values may stand next to the name, as in read_sdc -version 2.1 pins.sdc.
+                words = [name.strip()] + name.split()
+                found = [_find_sdc(word, [run_dir, "", os.path.dirname(path)]) for word in words]
+                if any(found):
+                    todo.extend(filter(None, found))
+                # A plain word that names no file is an item of a list, as in [get_ports {source dest}].
+                elif re.search(r"^\[|[./$~]", name):
+                    answer = None
+    return answer
 
 
 class CadenceTool(HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, HammerTool):
@@ -148,7 +189,11 @@ class CadenceTool(HasSDCSupport, HasCPFSupport, HasUPFSupport, TCLTool, HammerTo
         # Hammer-generated clock fragment, to avoid duplicate create_clock, and goes
         # first so the pin fragment's -clock references resolve. One without clocks
         # (for example from Yosys) keeps Hammer's clocks and the original order.
-        post_synth_has_clocks = post_synth_sdc is not None and _sdc_defines_clocks(post_synth_sdc)
+        post_synth_has_clocks = post_synth_sdc is not None and _sdc_defines_clocks(post_synth_sdc, self.run_dir)
+        if post_synth_has_clocks is None:
+            self.logger.warning(f"Hammer cannot read {post_synth_sdc} or a file that it sources, so it leaves its own "
+                                "clocks out. Make sure that this SDC creates the clocks.")
+            post_synth_has_clocks = True
         if post_synth_has_clocks:
             clock_fragment = os.path.join(self.run_dir, "clock_constraints_fragment.sdc")
             sdc_files = [f for f in sdc_files if f != clock_fragment]
