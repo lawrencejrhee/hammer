@@ -47,6 +47,11 @@ par.innovus:
   # This is useful for RC delay estimation if you don't have IO cells routed to bumps via the flip-chip router.
   early_route_bumps: false
 
+  # Space in microns that the pins of the top level keep from the power straps of their layer.
+  # Useful where a via needs more space to a strap than a wire does. Add _<layer> to the key for a single layer.
+  # type: float
+  pin_strap_space: 0.0
+
   # Perform signoff timing, then timing/DRV/power optimization with opt_signoff.
   # Should only be run at the very end, as runtime impact is significant.
   # Requires the same version of Tempus to be installed at ${cadence.cadence_home}/SSV/SSV${par.innovus.bin}/bin

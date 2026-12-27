@@ -184,6 +184,10 @@ par.power_straps_mode: generate # Power Straps
 par.generate_power_straps_method: by_tracks
 par.blockage_spacing: 2.0
 par.blockage_spacing_top_layer: met4
+# The track beside a strap has room for a wire, but not for a via
+par.innovus.pin_strap_space_met2: 0.35
+par.innovus.pin_strap_space_met3: 0.44
+par.innovus.pin_strap_space_met4: 0.44
 par.generate_power_straps_options:
   by_tracks:
     strap_layers:

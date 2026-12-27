@@ -13,6 +13,7 @@ import re
 from hammer.utils import get_or_else, optional_map
 from hammer.vlsi import HammerTool, HammerPlaceAndRouteTool, HammerToolStep, HammerToolHookAction, \
     PlacementConstraintType, HierarchicalMode, ILMStruct, ObstructionType, Margins, Supply, PlacementConstraint, MMMCCornerType
+from hammer.vlsi.constraints import PinAssignment
 from hammer.vlsi.units import CapacitanceValue
 from hammer.logging import HammerVLSILogging
 import hammer.tech as hammer_tech
@@ -1321,6 +1322,36 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             pass
         return True
 
+    def pin_keepouts_tcl(self, pin_assignments: List[PinAssignment]) -> str:
+        """ Commands that block the tracks beside power straps where a pin would leave no room for a via. """
+        output = []  # type: List[str]
+        for layer in sorted({layer for pin in pin_assignments if pin.location is None for layer in pin.layers or []}):
+            try:
+                space = float(self.get_setting_suffix("par.innovus.pin_strap_space", layer))
+            except KeyError:
+                # A plugin that is derived from this one may have defaults of its own.
+                space = 0.0
+            if space > 0:
+                output.append(f"""
+foreach strap [get_db [get_db nets -if {{.is_power || .is_ground}}] .special_wires -if {{.layer.name == {layer}}}] {{
+    lassign [lindex [get_db $strap .rect] 0] x0 y0 x1 y1
+    set box [list [expr {{$x0 - {space}}}] [expr {{$y0 - {space}}}] [expr {{$x1 + {space}}}] [expr {{$y1 + {space}}}]]
+    create_route_blockage -name hammer_pin_keepout -layers {layer} -spacing 0 -rects $box
+}}""")
+        return "".join(output).lstrip()
+
+    def other_pins_tcl(self, pins: str, placed: List[PinAssignment]) -> str:
+        """ Commands that set hammer_pins to the ports that pins names, without those that are placed already. """
+        def names(text: str) -> str:
+            word = text if re.fullmatch(r"[\w*?]+|\{.*\}", text) else "{" + text + "}"
+            return f"[get_db [get_db ports {word}] .base_name]"
+
+        return f"""set hammer_placed [concat {' '.join(names(pin.pins) for pin in placed)}]
+set hammer_pins {{}}
+foreach name {names(pins)} {{
+    if {{$name ni $hammer_placed}} {{lappend hammer_pins $name}}
+}}"""
+
     def place_pins(self) -> bool:
         fp_consts = self.get_placement_constraints()
         topconst = None  # type: Optional[PlacementConstraint]
@@ -1352,8 +1383,24 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.append(f"set_db assign_pins_promoted_macro_top_layer {self.get_stackup().get_metal_by_index(-1).name}")
             self.append('set all_ppins ""')
 
+        keepouts = self.pin_keepouts_tcl(pin_assignments)
+        # A keepout would move a pin that has an exact location, so these pins come first.
+        exact = [pin for pin in pin_assignments if keepouts and pin.location is not None]
+        others = [pin for pin in pin_assignments if not keepouts or pin.location is None]
+
         promoted_pins = []  # type: List[str]
-        for pin in pin_assignments:
+        for index, pin in enumerate(exact + others):
+            # An entry such as "*" also names the pins that have an exact location.
+            names_placed_pins = bool(exact) and pin.location is None and not pin.preplaced
+            if keepouts and index == len(exact):
+                if exact:
+                    # Innovus takes no notice of blockages that are made in the middle of a batch.
+                    for batch in (False, True):
+                        if self.use_python:
+                            self.py_append(f"db().assign_pins_edit_in_batch = {batch}")
+                        else:
+                            self.verbose_append(f"set_db assign_pins_edit_in_batch {str(batch).lower()}")
+                self.py_append(f"tcl.eval({keepouts!r})") if self.use_python else self.append(keepouts)
             if pin.preplaced:
                 if self.use_python:
                     self.py_append(f"_ppins = db().nets('{pin.pins}').driver_pins or db().nets('{pin.pins}').load_pins")
@@ -1417,7 +1464,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 cmd = [
                     "edit_pin",
                     "-fixed_pin",
-                    "-pin", pin.pins,
+                    "-pin", "$hammer_pins" if names_placed_pins else pin.pins,
                     "-hinst", self.top_module,
                     pattern_arg,
                     layers_arg,
@@ -1432,7 +1479,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 if self.use_python:
                     py_kwargs = {}
                     py_kwargs['fixed_pin'] = 'True'
-                    py_kwargs['pin'] = repr(pin.pins)
+                    py_kwargs['pin'] = "_pins" if names_placed_pins else repr(pin.pins)
                     py_kwargs['hinst'] = repr(self.top_module)
                     if cadence_side:
                         py_kwargs['side'] = repr(cadence_side)
@@ -1458,7 +1505,15 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                     if pin.depth is not None:
                         py_kwargs['pin_depth'] = pin.depth
                     kw_str = ', '.join(f"{k}={v}" for k, v in py_kwargs.items())
-                    self.py_append(f"edit_pin({kw_str})")
+                    if names_placed_pins:
+                        script = self.other_pins_tcl(pin.pins, exact) + "\njoin $hammer_pins"
+                        self.py_append(f"_pins = tcl.eval({script!r}).split()")
+                        self.py_append(f"if _pins: edit_pin({kw_str})")
+                    else:
+                        self.py_append(f"edit_pin({kw_str})")
+                elif names_placed_pins:
+                    self.append(self.other_pins_tcl(pin.pins, exact))
+                    self.append(f"if {{[llength $hammer_pins] > 0}} {{{' '.join(cmd)}}}")
                 else:
                     self.verbose_append(" ".join(cmd))
 
@@ -1468,6 +1523,9 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         else:
             self.verbose_append("if {[llength $all_ppins] ne 0} {assign_io_pins -move_fixed_pin -pins [get_db $all_ppins .net.name]}")
             self.verbose_append("set_db assign_pins_edit_in_batch false")
+        if keepouts:
+            remove = "delete_route_blockages -name hammer_pin_keepout"
+            self.py_append(f"tcl.eval({remove!r})") if self.use_python else self.append(remove)
         return True
 
     def power_straps(self) -> bool:
