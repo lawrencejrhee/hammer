@@ -868,12 +868,13 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
             # Sub-step flow control from the trigger form. The flags attach only
             # to the chosen stage's tasks (default syn) and never to bridge
             # actions, so a from_step meant for syn can't break par or syn-to-par.
+            # Blocks that the run does not name keep their results.
             _steps_stage = str(_mods.get('steps_stage') or 'syn')
             _is_stage_task = ("-to-" not in action_clean
                               and not action_clean.startswith("hier-")
                               and (action_clean == _steps_stage
                                    or action_clean.startswith(_steps_stage + "-")))
-            if _is_stage_task:
+            if _is_stage_task and context is not None and _module_selected(_task_module(context['task']), _mods):
                 for _flag in ("from_step", "to_step", "only_step"):
                     _val = str(_mods.get(_flag) or "").strip()
                     if _val:
