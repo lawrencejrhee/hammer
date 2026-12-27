@@ -1232,8 +1232,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.py_append(f"# Write child module instance paths")
             self.py_append(f"_child_modules = {{}}")
             for cell in child_modules:
-                self.py_append(f"_inst_paths = get_db(get_db('modules', _if='.name=={cell}'), '.hinsts.name')")
-                self.py_append(f"_child_modules['{cell}'] = _inst_paths if isinstance(_inst_paths, list) else _inst_paths.split()")
+                self.py_append(f"_child_modules[{cell!r}] = "
+                               f"list(db().hinsts().filter(lambda h: h.module.name == {cell!r}).name)")
             self.py_append(f"with open({repr(child_modules_path)}, 'w') as _f:")
             self.py_append(f"    import json; json.dump(_child_modules, _f, indent=2)")
             self.py_append("")
