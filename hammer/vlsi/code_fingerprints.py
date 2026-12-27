@@ -732,6 +732,8 @@ _ABS_TOKEN_RE = re.compile(r"(/[A-Za-z0-9._+@%=-]+(?:/[A-Za-z0-9._+@%=-]+)+)")
 _ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
 _EVERYTHING = "*"
 _FUNC_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_NAMED_CODE = (*_FUNC_DEFS, ast.ClassDef)
+_ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
 _SHARED_BASES = frozenset({"self", "cls"})
 
 _SOURCES: Dict[str, bytes] = {}
@@ -915,6 +917,18 @@ class _HookModule:
         return self.name if os.path.basename(self.path) == "__init__.py" else self.name.rpartition(".")[0]
 
 
+def _import_aliases(mods: Iterable[_HookModule]) -> Dict[str, Set[str]]:
+    """The names behind those that the modules import as another name."""
+    aliases: Dict[str, Set[str]] = {}
+    for mod in mods:
+        for x in (ast.walk(mod.tree) if mod.tree is not None else ()):
+            if isinstance(x, (ast.Import, ast.ImportFrom)):
+                for a in x.names:
+                    if a.asname and a.asname != a.name:
+                        aliases.setdefault(a.asname, set()).add(a.name.rsplit(".", 1)[-1])
+    return aliases
+
+
 class _HookAnalysis:
     """Attribution by subtraction: which code units only other stages' hook getters reach."""
 
@@ -949,13 +963,7 @@ class _HookAnalysis:
                 self.by_name.setdefault(n, []).append(u)
             for n in u.stores:
                 self.writers.setdefault(n, []).append(u)
-        self.aliases: Dict[str, Set[str]] = {}
-        for mod in mods:
-            for x in (ast.walk(mod.tree) if mod.tree is not None else ()):
-                if isinstance(x, (ast.Import, ast.ImportFrom)):
-                    for a in x.names:
-                        if a.asname and a.asname != a.name:
-                            self.aliases.setdefault(a.asname, set()).add(a.name.rsplit(".", 1)[-1])
+        self.aliases = _import_aliases(mods)
         global_refs = _refs([n for mod in mods for n in mod.loose], import_time=True)
         self.stage_reach = {s: self.reach([u for u in self.units if u.seed == s]) for s in _HOOK_STAGES}
         any_stage: Set[_HookUnit] = set().union(*self.stage_reach.values())
@@ -1144,8 +1152,7 @@ def files_in_tool(driver: Any, cli: Any, stage: str, roots: Roots, memo: Dict[st
     """Lines for the files outside the build folder that the code of a stage's tool names if the tool lies outside the
     hammer package, and the files that this code handles."""
     tool = _settings_and_build_dir(driver)[0].get(f"vlsi.core.{stage}_tool")
-    mods = _tool_modules(tool)[1] if tool and isinstance(tool, str) else []
-    code: List[Tuple[_HookModule, List[Any]]] = [(mod, [mod.tree]) for mod in mods if mod.tree is not None]
+    code = _code_of_tool(*_tool_modules(tool)) if tool and isinstance(tool, str) else []
     if not code:
         return [], Handled()
     _, named, handled = _files_of_code(driver, cli, stage, code)
@@ -1197,22 +1204,71 @@ def _literal_lines(analysis: _HookAnalysis, kept: Set[_HookUnit], roots: Roots, 
     return ["file|" + _literal_line(p, roots, memo) for p in sorted(paths) if os.path.realpath(p) not in config_files]
 
 
+def _names_in(code: List[Tuple[_HookModule, List[Any]]], db: Dict[str, Any]) -> Set[str]:
+    """The strings in the code of some modules and the names that it puts together to ask for settings."""
+    from hammer.vlsi.hook_files import HookCode
+    names = {x.value for _, nodes in code for node in nodes for x in ast.walk(node)
+             if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    return names | HookCode(code, NameLookup([], settings=db), {}).settings()
+
+
 def _other_stage_lines(driver: Any, cli: Any, stage: str, analysis: _HookAnalysis, kept: Set[_HookUnit]) -> List[str]:
-    """Lines for the settings of other stages that kept code outside the hammer package names as strings."""
+    """Lines for the settings of other stages that kept code outside the hammer package names."""
     from hammer.vlsi import fingerprints
-    names: Set[str] = set()
-    for mod in analysis.mods:
-        if mod.path.startswith(_HAMMER + os.sep):
-            continue
-        for node in [u.node for u in kept if u.mod is mod] + mod.loose:
-            names.update(x.value for x in ast.walk(node) if isinstance(x, ast.Constant) and isinstance(x.value, str)
-                         and fingerprints.owner(x.value) not in (fingerprints.GLOBAL_SCOPE, stage))
+    code = [(mod, [u.node for u in analysis.units if u in kept and u.mod is mod] + mod.loose)
+            for mod in analysis.mods if not mod.path.startswith(_HAMMER + os.sep)]
     database = getattr(driver, "database", None)
-    if not names or database is None:
+    if not code or database is None:
         return []
-    return fingerprints.other_stage_key_lines(
-        json.loads(database.get_database_json()), names, stage, path_roots(driver), fingerprints.action_memo(driver),
-        fingerprints._own_rundir(driver, cli, stage))
+    db = json.loads(database.get_database_json())
+    return fingerprints.other_stage_key_lines(db, _names_in(code, db), stage, path_roots(driver),
+                                              fingerprints.action_memo(driver),
+                                              fingerprints._own_rundir(driver, cli, stage))
+
+
+def _code_of_tool(cls: Optional[type], mods: List[_HookModule]) -> List[Tuple[_HookModule, List[Any]]]:
+    """The code of a tool's modules without the other tools in them and what only those use."""
+    from hammer.vlsi.hammer_tool import HammerTool
+    bodies = [(mod, [st for st in mod.tree.body if _simple_targets(st) != ["__all__"]])
+              for mod in mods if mod.tree is not None]
+    aliases = _import_aliases(mods)
+    defined: Dict[str, List[ast.AST]] = {}
+    own: Set[ast.AST] = set()
+    others: List[ast.AST] = []
+    for mod, body in bodies:
+        for st in body:
+            names = _simple_targets(st) or [] if isinstance(st, _ASSIGNMENTS) else []
+            for name in [st.name] if isinstance(st, _NAMED_CODE) else names:
+                defined.setdefault(name, []).append(st)
+            live = getattr(mod.live, st.name, None) if isinstance(st, ast.ClassDef) else None
+            if cls is not None and isinstance(live, type):
+                if live in cls.__mro__:
+                    own.add(st)
+                elif issubclass(live, HammerTool):
+                    others.append(st)
+
+    def used(start: Iterable[ast.AST]) -> Set[ast.AST]:
+        seen: Set[ast.AST] = set()
+        todo = list(start)
+        while todo:
+            st = todo.pop()
+            if st not in seen:
+                seen.add(st)
+                for ref in _refs([st], import_time=not isinstance(st, _NAMED_CODE)):
+                    todo += [d for name in (ref, *aliases.get(ref, ())) for d in defined.get(name, ())]
+        return seen
+
+    theirs = used(others)
+    every = [st for _, body in bodies for st in body]
+    defined[_EVERYTHING] = every
+    kept = used(st for st in every if st in own or st not in theirs)
+    return [(mod, [st for st in body if st in kept]) for mod, body in bodies]
+
+
+def names_in_tool(tool_module: str, db: Dict[str, Any]) -> Set[str]:
+    """_names_in the code of a tool that lies outside the hammer package."""
+    code = _code_of_tool(*_tool_modules(tool_module))
+    return _names_in(code, db) if code else set()
 
 
 def _canon(value: Any, roots: Roots, depth: int = 0) -> Any:

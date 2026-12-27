@@ -1440,8 +1440,13 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
     with _computing(f"{type(tech).__name__}.{getter}"):
         tech_hooks = _ask_tech_hooks(driver, getter, tool)
     user_hooks = list(extra_hooks or [])
+    with _computing(f"{tag}.tool_fingerprint_sha256 ({tool or 'no tool'})"):
+        names = code_fingerprints.names_in_tool(tool, db) if tool else set()
     with _computing(f"settings and directories the {tag} tool reads"):
         readers = reader_lines(db, tag, roots, memo, own_rundir)
+        others = other_stage_key_lines(db, names, tag, roots, memo, own_rundir)
+        # A helper may list the inputs of every stage, which are results of others and not what this one reads.
+        readers[tag] = sorted({*readers[tag], *(line for line in others if not _in_obj_dir(line))})
     with _computing("files hook steps read"):
         hook_inputs = hook_input_lines(driver, {tag: tech_hooks + user_hooks}, roots, memo)
     scopes = merge_scopes(config, libraries, decks, readers, hook_inputs)

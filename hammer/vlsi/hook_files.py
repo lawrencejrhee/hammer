@@ -714,6 +714,17 @@ class HookCode:
             found.update((node, folders) for node in seen)
         return found
 
+    def settings(self) -> Set[str]:
+        """The names of the settings that the code asks its tool for."""
+        found: Set[str] = set()
+        for name in ("get_setting", "get_setting_suffix"):
+            for call in self._calls.get(name, []):
+                given = dict(zip(("key", "suffix"), call.args), **{str(k.arg): k.value for k in call.keywords})
+                keys = set(map(_text, self.values(given.get("key"))))
+                ends = self.values(given.get("suffix")) if name == "get_setting_suffix" else []
+                found.update(keys, (f"{key}_{_text(end)}" for key in keys for end in ends))
+        return found
+
     def files(self) -> Tuple[Set[str], Set[str], Set[str]]:
         """The files that the code names, from the folders of the lookup and beside its modules, without its modules
         and the files that it writes, or a report that it may write; then the ones that it writes and the ones that it
