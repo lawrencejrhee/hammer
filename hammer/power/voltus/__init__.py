@@ -536,7 +536,7 @@ class Voltus(HammerPowerTool, CadenceTool):
 
         # TODO (daniel) deal with different tb/dut hierarchies
         tb_name = self.get_setting("power.inputs.tb_name")
-        tb_dut = self.get_setting("power.inputs.tb_dut")
+        tb_dut = self.tb_dut.replace(".", "/")
         tb_scope = "{}/{}".format(tb_name, tb_dut)
 
         if len(self.timed_waveforms) < len(self.waveforms):

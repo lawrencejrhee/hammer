@@ -112,6 +112,15 @@ def test_the_rail_analysis_of_voltus_reads_what_the_power_analysis_wrote(tmp_pat
     assert written == [power_dir + view for power_dir, _ in analyses for view in views]
 
 
+def test_voltus_looks_for_the_design_in_a_nested_test_bench(tmp_path) -> None:
+    tool = _power_tool(tmp_path, "voltus", **{"power.inputs.waveforms": ["/runs/a.vcd"],
+                                              "power.inputs.start_times": ["0ns"], "power.inputs.end_times": ["5ns"],
+                                              "power.inputs.saifs": ["/runs/add/ucli.saif"]})
+    assert tool.active_power()
+    scopes = [line.split("-scope ")[1] for line in _commands(tool) if line.startswith("read_activity_file ")]
+    assert scopes == ["bench/chip/dut"] * 2
+
+
 def test_voltus_says_which_waveforms_have_no_time_window(tmp_path, monkeypatch, capfd) -> None:
     written, analyses = _voltus_folders(tmp_path, monkeypatch, **{
         "vlsi.inputs.mmmc_corners": [],
