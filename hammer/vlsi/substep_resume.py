@@ -736,39 +736,61 @@ def _db_fallback_plan(driver: Any, stage_tag: str, rundir: str) -> Optional[Dict
         return None
 
 
+def _writes_checkpoints(tool: Any) -> bool:
+    """Whether the tool's plugin writes a pre_<step> database between its steps."""
+    for cls in type(tool).__mro__:
+        code = getattr(vars(cls).get("do_between_steps"), "__code__", None)
+        if code is None:
+            continue
+        if any("pre_" in const for const in code.co_consts if isinstance(const, str)):
+            return True
+        if "super" not in code.co_names:
+            return False
+    return False
+
+
+def _database_set_up() -> bool:
+    """Whether any setting names a cache database."""
+    from hammer.vlsi import pd_store
+    try:
+        return any(source != "default" for _, source in pd_store.pg_fields().values())
+    except Exception:
+        return True
+
+
 def ensure_step_checkpoint(driver: Any, stage_tag: str, rundir: str, step_name: str,
                            log_name: str = "genus.log"):
-    """Validate a user-chosen start step: its pre_<step> checkpoint must exist
-    locally or be fetchable from the database. Returns (ok, detail); on
-    failure the detail lists what IS available."""
-    try:
-        if _checkpoint_present(rundir, step_name):
-            return True, "local"
-        key = _stage_key(driver, stage_tag)
-        if _db_enabled(driver) and key is not None:
-            from hammer.vlsi import pd_store
+    """Validate a user-chosen start step: when the tool's plugin writes
+    pre_<step> checkpoints, that of this step must exist locally or be
+    fetchable from the database. Returns (ok, detail); on failure the detail
+    says what is missing and what to type instead."""
+    if _checkpoint_present(rundir, step_name):
+        return True, "local"
+    from hammer.vlsi import pd_store
+    from hammer.vlsi.pd_cache import _STAGE_TOOL_ATTRS
+    tool = getattr(driver, _STAGE_TOOL_ATTRS[stage_tag], None)
+    if tool is not None and not _writes_checkpoints(tool):
+        return True, "none needed"
+    names = [os.path.basename(p)[len("pre_"):] for p in glob.glob(os.path.join(rundir, "pre_*"))]
+    steps = {n for n in names if re.fullmatch(r"[A-Za-z0-9_]+", n) and _checkpoint_present(rundir, n)}
+    missing = f"there is no database pre_{step_name} in {rundir}"
+    key = _stage_key(driver, stage_tag) if _db_enabled(driver) else None
+    if key is not None:
+        try:
             rec = pd_store.fetch_checkpoint(key, step=step_name)
             if rec is not None:
                 problem = _materialize_db_checkpoint(rec, rundir)
                 if problem is None:
                     return True, "database"
                 return False, f"the database checkpoint for step '{step_name}' cannot be used here: {problem}."
-        local = sorted(os.path.basename(p)[len("pre_"):]
-                       for p in glob.glob(os.path.join(rundir, "pre_*"))
-                       if _checkpoint_present(rundir, os.path.basename(p)[len("pre_"):]))
-        indb = []
-        if _db_enabled(driver) and key is not None:
-            try:
-                from hammer.vlsi import pd_store
-                indb = [r["step"] for r in pd_store.find_checkpoints(stage_key=key)]
-            except Exception:
-                indb = []
-        return False, (f"no checkpoint exists for step '{step_name}'. "
-                       f"Available locally: {', '.join(local) or 'none'}. "
-                       f"Available in the database for these inputs: "
-                       f"{', '.join(indb) or 'none'}.")
-    except Exception as exc:
-        return False, f"checkpoint lookup failed: {exc}"
+            steps.update(r["step"] for r in pd_store.find_checkpoints(stage_key=key))
+            missing += " or in the cache database"
+        except Exception as exc:
+            if _database_set_up():
+                reason = str(exc).strip().partition("\n")[0].rstrip(".")
+                missing += f", and the cache database cannot be used: {reason}"
+    instead = f"Type one of these steps instead: {', '.join(sorted(steps))}. Or leave" if steps else "Leave"
+    return False, f"{missing}. {instead} the step option out to run the whole stage."
 
 
 def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,

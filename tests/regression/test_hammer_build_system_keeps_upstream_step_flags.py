@@ -6,6 +6,7 @@ import pytest
 
 from hammer.config import HammerJSONEncoder
 from hammer.par.mockpar import MockPlaceAndRoute
+from hammer.synthesis.mocksynth import MockSynth
 from hammer.vlsi import CLIDriver, rtl_check
 
 PAR_STEPS = []
@@ -116,8 +117,14 @@ def test_par_step_flags_run_the_steps_upstream_hammer_runs(tmp_path, flags, step
     assert f.par(*flags) == (0, steps, True)
 
 
-def test_make_mode_still_wants_a_checkpoint_for_a_later_start_step(tmp_path) -> None:
+def test_make_mode_still_wants_a_checkpoint_for_a_later_start_step(tmp_path, monkeypatch) -> None:
+    def do_between_steps(self, prev, next) -> bool:
+        (Path(self.run_dir) / f"pre_{next.name}").write_text(prev.name)
+        return True
+
+    monkeypatch.setattr(MockSynth, "do_between_steps", do_between_steps, raising=False)
     f = Flow(tmp_path, "make")
     assert f.syn()[0] == 0
+    (f.obj / "syn-rundir" / "pre_step3").unlink()
     code, ran, _ = f.syn("--from_step", "step3")
     assert code == 1 and ran == []
