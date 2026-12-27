@@ -17,6 +17,8 @@ from hammer.common.cadence import CadenceTool
 
 
 class Voltus(HammerPowerTool, CadenceTool):
+    ANALYSES = ["static", "vectorless", "activity", "average", "rail"]
+
     @property
     def post_synth_sdc(self) -> Optional[str]:
         # No post-synth SDC input for power...
@@ -141,12 +143,30 @@ class Voltus(HammerPowerTool, CadenceTool):
             self.init_design,
             self.static_power,
             self.active_power,
+            self.average_power,
             self.static_rail,
             self.active_rail,
             self.run_voltus
         ])
 
+    def analyzes(self, name: str) -> bool:
+        """Whether power.voltus.analyses asks for this analysis."""
+        return name in self.get_setting("power.voltus.analyses")
+
     def check_level(self) -> bool:
+        asked, wrong = self.get_setting("power.voltus.analyses"), None
+        if not isinstance(asked, list) or any(name not in self.ANALYSES for name in asked):
+            wrong = f"is {asked!r}. Give a list with any of {self.ANALYSES}."
+        elif "average" in asked and not self.saifs:
+            wrong = ("asks for the average power of the SAIF files, but there are none. "
+                     "Set sim.inputs.saif.mode for the simulation, or list files in power.inputs.saifs.")
+        elif "rail" in asked and not {"static", "vectorless", "activity"} & set(asked):
+            wrong = "asks for rail, which needs static, vectorless or activity in the list too."
+        elif asked and set(asked) <= {"activity", "rail"} and not (self.saifs or self.timed_waveforms):
+            wrong = "asks only for activity, but there is no SAIF file and no waveform with a start and an end time."
+        if wrong:
+            self.logger.error("power.voltus.analyses " + wrong)
+            return False
         if self.level == FlowLevel.PAR:
             return True
         else:
@@ -155,6 +175,8 @@ class Voltus(HammerPowerTool, CadenceTool):
 
 
     def init_technology(self) -> bool:
+        if not self.analyzes("rail"):
+            return True  # Only the rail analysis reads power grid libraries.
         corners = self.get_mmmc_corners()
 
         # Options for set_pg_library_mode
@@ -473,6 +495,8 @@ class Voltus(HammerPowerTool, CadenceTool):
         verbose_append("set_db power_method static")
         verbose_append("set_db power_write_static_currents true")
         verbose_append("set_db power_write_db true")
+        if not self.analyzes("static"):
+            return True
 
         # Report based on MMMC mode
         corners = self.get_mmmc_corners()
@@ -514,7 +538,8 @@ class Voltus(HammerPowerTool, CadenceTool):
         if not corners:
             if self.extra_corners_only:
                 self.logger.warning("power.inputs.extra_corners_only not valid in non-MMMC mode! Reporting active power for default analysis view only.")
-            verbose_append("report_power -out_dir activePowerReports")
+            if self.analyzes("vectorless"):
+                verbose_append("report_power -out_dir activePowerReports")
         else:
             if self.extra_corners_only:
                 extra_corners = list(filter(lambda c: c.type is MMMCCornerType.Extra, corners))
@@ -532,7 +557,11 @@ class Voltus(HammerPowerTool, CadenceTool):
                     view_name = "{c}.extra_view".format(c=corner.name)
                 else:
                     raise ValueError("Unsupported MMMCCornerType")
-                verbose_append("report_power -view {VIEW} -out_dir activePowerReports.{VIEW}".format(VIEW=view_name))
+                if self.analyzes("vectorless"):
+                    verbose_append("report_power -view {VIEW} -out_dir activePowerReports.{VIEW}".format(VIEW=view_name))
+
+        if not self.analyzes("activity"):
+            return True
 
         # TODO (daniel) deal with different tb/dut hierarchies
         tb_name = self.get_setting("power.inputs.tb_name")
@@ -600,6 +629,27 @@ class Voltus(HammerPowerTool, CadenceTool):
                         raise ValueError("Unsupported MMMCCornerType")
                     verbose_append("report_power -view {VIEW} -out_dir activePowerReports.{SAIF_FILE}.{VIEW}".format(VIEW=view_name, SAIF_FILE=saif_file))
 
+        return True
+
+    def average_power(self) -> bool:
+        """Average power of every SAIF file, from the number of times that each net toggles."""
+        if not self.analyzes("average"):
+            return True
+        self.verbose_append("set_db power_method static")
+        self.verbose_append("set_db power_write_static_currents false")
+        self.verbose_append("set_db power_write_db false")
+        scope = f"{self.tb_name}/{self.tb_dut.replace('.', '/')}"
+        corners = self.get_mmmc_corners()
+        if self.extra_corners_only:
+            corners = [corner for corner in corners if corner.type is MMMCCornerType.Extra] or corners
+        views = [f"{corner.name}.{corner.type.name.lower()}_view" for corner in corners]
+        for path, name in self.report_names(self.saifs, 2).items():
+            saif = os.path.join(os.getcwd(), path)
+            self.verbose_append(f"read_activity_file -reset -format SAIF {saif} -scope {scope}")
+            for view in views:
+                self.verbose_append(f"report_power -view {view} -out_dir averagePowerReports.{name}.{view}")
+            if not views:
+                self.verbose_append(f"report_power -out_dir averagePowerReports.{name}")
         return True
 
     def rail_analysis(self, method: str, power_dir: str, output_dir: Optional[str] = None) -> bool:
@@ -706,6 +756,8 @@ class Voltus(HammerPowerTool, CadenceTool):
         return True
 
     def static_rail(self) -> bool:
+        if not (self.analyzes("rail") and self.analyzes("static")):
+            return True
         return self.rail_analysis("static", "staticPowerReports")
 
     @property
@@ -716,8 +768,15 @@ class Voltus(HammerPowerTool, CadenceTool):
                         self.get_setting("power.inputs.end_times")))
 
     def active_rail(self) -> bool:
+        if not self.analyzes("rail"):
+            return True
+
         # Vectorless database
-        passed = self.rail_analysis("dynamic", "activePowerReports", "activeRailReports")
+        passed = True
+        if self.analyzes("vectorless"):
+            passed = self.rail_analysis("dynamic", "activePowerReports", "activeRailReports")
+        if not self.analyzes("activity"):
+            return passed
 
         # Vectorbased databases, which active_power names after its MMMC views when there are any
         power_dir = "activePowerReports." if self.get_mmmc_corners() else "activePower."
@@ -766,7 +825,23 @@ class Voltus(HammerPowerTool, CadenceTool):
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
+        older = self._reports_older_than(power_tcl_filename)
+        if older:
+            self.logger.warning(f"These reports in {self.run_dir} are from an earlier run: {', '.join(older)}")
+
         return self.check_script_end(output, power_tcl_filename)
+
+    def _reports_older_than(self, script: str) -> List[str]:
+        """The folders with reports in which nothing was written since the script of this run."""
+        kinds = ("staticPower", "activePower", "averagePower", "staticRail", "activeRail")
+        start, older = os.path.getmtime(script), []
+        for name in sorted(os.listdir(self.run_dir)):
+            if name.startswith(kinds):
+                files = [os.path.join(place, file) for place, _, files in os.walk(os.path.join(self.run_dir, name))
+                         for file in [".", *files]]
+                if files and max(os.lstat(file).st_mtime for file in files) < start:
+                    older.append(name)
+        return older
 
 
 

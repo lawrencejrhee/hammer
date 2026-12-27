@@ -22,6 +22,15 @@ power.voltus:
   # Each library is required to have a name. If the library has a power grid view provided, they are skipped.
   macro_pgv: true
 
+  # What to analyze. Every analysis takes its time, so leave out what you do not need.
+  # - static: power with a default activity
+  # - vectorless: power over time with a default activity
+  # - activity: power over time of every waveform and SAIF file
+  # - average: average power of every SAIF file, much faster than activity, with the totals in power.rpt
+  # - rail: IR drop and electromigration of the static, vectorless and activity analyses in this list
+  # type: List[str]
+  analyses: ["static", "vectorless", "activity", "rail"]
+
   # Accuracy for rail analysis (choices are "xd" and "hd")
   # If left null, accuracy will be selected based on which PG views can be generated
   rail_accuracy: null
