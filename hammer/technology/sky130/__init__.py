@@ -1618,6 +1618,12 @@ class SKY130Tech(HammerTechnology):
                     "generate_lvs_ctl_file", pegasus_lvs_add_130a_primitives
                 )
             )
+        else:
+            pegasus_hooks.append(
+                HammerTool.make_post_insertion_hook(
+                    "generate_lvs_ctl_file", pegasus_lvs_short_tie_cell_resistors
+                )
+            )
         hooks = {"calibre": calibre_hooks, "pegasus": pegasus_hooks}
         return hooks.get(tool_name, [])
 
@@ -2138,6 +2144,13 @@ def pegasus_lvs_add_130a_primitives(ht: HammerTool) -> bool:
         fixed_contents = contents + lvs_box
         f.seek(0)
         f.write(fixed_contents)
+    return True
+
+def pegasus_lvs_short_tie_cell_resistors(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Short the resistors of the tie cell only in LVS"
+    # The Cadence decks extract the poly resistors between the rails and the outputs of the tie cell as wires.
+    with open(ht.lvs_ctl_file, "a") as f:  # type: ignore
+        f.write("\nlvs_filter_device R(SKY130_FD_PR__RES_GENERIC_PO) -short -source;\n")
     return True
 
 def sram22_lvs_recognize_gates_all(ht: HammerTool) -> bool:
