@@ -1727,7 +1727,9 @@ class HammerDriver:
                     for md in pc:
                         md  # one entry dict with a list or dict
                         for mc in md.values():
-                            if config_path_key in mc:
+                            # The output of a stage, which the next stage reads, already has the path.
+                            if config_path_key in mc or \
+                                    isinstance(mc, list) and any(config_path_key in entry for entry in mc):
                                 pass
                             elif isinstance(mc, list):  # legacy (see below)
                                 mc.append({config_path_key: hier_constraint_source})
