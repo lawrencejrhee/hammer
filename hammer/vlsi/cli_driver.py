@@ -757,9 +757,13 @@ class CLIDriver:
             # Store the computed fingerprint into the master database so stage_change_check
             # can treat RTL changes as dependency changes.
             rtl_include_walk: List[str] = []
+            rtl_missing = False
             try:
                 if not legacy and driver.database.has_setting("synthesis.inputs.input_files"):
                     rtl_inputs = list(driver.database.get_setting("synthesis.inputs.input_files", nullvalue=[]))
+                    for path in rtl_inputs:
+                        if not os.path.isfile(path):
+                            raise FileNotFoundError(2, "No such file or directory", path)
                     defines = []
                     if driver.database.has_setting("synthesis.inputs.defines"):
                         defines = list(driver.database.get_setting("synthesis.inputs.defines", nullvalue=[]))
@@ -783,12 +787,16 @@ class CLIDriver:
                             "to restore the elaborated-design fingerprint.")
                     driver.database.set_setting("vlsi.rtl_fingerprint_sha256", overall_sha256)
             except FileNotFoundError as e:
-                if action_type in ("synthesis", "syn") or _reads_missing_rtl(driver, action_type):
-                    driver.log.error(f"RTL file not found: {e.filename}")
-                    return None
+                rtl_missing = action_type in ("synthesis", "syn") or _reads_missing_rtl(driver, action_type)
                 # Stages that read syn's outputs instead of the RTL keep the fingerprint recorded with those outputs.
                 recorded = _recorded_rtl_fingerprint(record)
-                if recorded is not None:
+                if rtl_missing:
+                    # A hook may still write the file, and a new value every time keeps the stage from being skipped.
+                    driver.database.set_setting("vlsi.rtl_fingerprint_sha256", "missing:" + os.urandom(16).hex())
+                    state = "is not a regular file" if os.path.exists(e.filename) else "not found"
+                    driver.log.warning(f"RTL file {state}: {e.filename}. Running this stage anyway, without "
+                                       "skipping it or caching its result.")
+                elif recorded is not None:
                     if recorded.startswith("bytes:"):
                         # A byte-hash fingerprint's collateral fingerprint also covers the include dirs.
                         rtl_include_walk = list(driver.database.get_setting("synthesis.inputs.include_dirs", nullvalue=[]))
@@ -970,7 +978,7 @@ class CLIDriver:
                         output_filename="syn-output.json",
                         run_fn=run_syn,
                         force_local=self.force_local or self.force_rerun or self._explicit_flow_control,
-                        store=not self._explicit_flow_control,
+                        store=not self._explicit_flow_control and not rtl_missing,
                         accept=scan_clean,
                         )
                     except BaseException:
@@ -1365,7 +1373,8 @@ class CLIDriver:
                         driver.tech.get_tech_sim_hooks(driver.sim_tool.name) + \
                         list(extra_hooks or []))
                 # Only a run that compiles and stops can be cached: a hit must never stand in for running a sim.
-                if has_test_suites and not legacy and not driver.database.get_setting("sim.inputs.execute_sim"):
+                if (has_test_suites and not legacy and not rtl_missing
+                        and not driver.database.get_setting("sim.inputs.execute_sim")):
                     from hammer.vlsi.pd_cache import cache_or_run
                     from hammer.vlsi import sim_tests
                     sim_tests.clear_run_files(driver.sim_tool.run_dir)
