@@ -318,6 +318,7 @@ class Sram22Info:
     lib_file: Path
     gds_file: Path
     verilog_sim: Path
+    spice_file: Optional[Path] = None
 
 
 def resolve_sram22(name: str, sram22_root: str = SRAM22_ROOT) -> Optional[Sram22Info]:
@@ -341,6 +342,8 @@ def resolve_sram22(name: str, sram22_root: str = SRAM22_ROOT) -> Optional[Sram22
     # at a missing file and watch Innovus blow up later.
     lef = base / f"{name}.lef"
     gds = base / f"{name}.gds"
+    if not gds.is_file():
+        gds = base / f"{name}.gds.gz"
     vsim = base / f"{name}.v"
     # The .lib file is per-corner; tt_025C_1v80 is the only one we care
     # about for the typical sky130 flow. It may have a .rc / .rcc / .c
@@ -349,6 +352,9 @@ def resolve_sram22(name: str, sram22_root: str = SRAM22_ROOT) -> Optional[Sram22
     if not (lef.is_file() and gds.is_file() and vsim.is_file() and lib_candidates):
         return None
     addr_width = (depth - 1).bit_length()
+    # sram22.spice, which the sky130 technology loads, has the netlists of all macros
+    spice = base / f"{name}.spice"
+    merged_spice = Path(sram22_root) / "sram22.spice"
     return Sram22Info(
         name=name,
         depth=depth, width=width, mux=mux, wmask=wmask,
@@ -358,6 +364,7 @@ def resolve_sram22(name: str, sram22_root: str = SRAM22_ROOT) -> Optional[Sram22
         lib_file=lib_candidates[0],
         gds_file=gds,
         verilog_sim=vsim,
+        spice_file=spice if spice.is_file() and not merged_spice.is_file() else None,
     )
 
 
@@ -496,6 +503,8 @@ def emit_sky130_yml(design: str, clock_ns: float, srams: List[Sram22Info]) -> st
         lines.append("# These feed each macro's LEF + .lib + GDS through Hammer's tech")
         lines.append("# plugin into Innovus, which is what lets par's place_inst find")
         lines.append("# the macros and the timing engine model them as cells.")
+        # The technology takes the netlists of the macros from the same folder.
+        lines.append(f'technology.sky130.sram22_sky130_macros: "{srams[0].base_dir.parent}"')
         lines.append("vlsi.technology.extra_libraries:")
         for s in srams:
             lines.append("  - library:")
@@ -504,6 +513,8 @@ def emit_sky130_yml(design: str, clock_ns: float, srams: List[Sram22Info]) -> st
             lines.append(f'      lef_file: "{s.lef_file}"')
             lines.append(f'      gds_file: "{s.gds_file}"')
             lines.append(f'      verilog_sim: "{s.verilog_sim}"')
+            if s.spice_file:
+                lines.append(f'      spice_file: "{s.spice_file}"')
             lines.append('      corner: {nmos: typical, pmos: typical, temperature: "25 C"}')
             lines.append('      supplies: {VDD: "1.80 V", GND: "0 V"}')
             lines.append('      provides: [{lib_type: sram, vt: svt}]')
@@ -725,6 +736,8 @@ def _emit_sky130_extras_yml(srams: List[Sram22Info]) -> str:
     if not srams:
         lines.append("# No SRAM macros detected. This file is intentionally empty.")
         return "\n".join(lines) + "\n"
+    # The technology takes the netlists of the macros from the same folder.
+    lines.append(f'technology.sky130.sram22_sky130_macros: "{srams[0].base_dir.parent}"')
     lines.append("vlsi.technology.extra_libraries:")
     for s in srams:
         lines.append("  - library:")
@@ -733,6 +746,8 @@ def _emit_sky130_extras_yml(srams: List[Sram22Info]) -> str:
         lines.append(f'      lef_file: "{s.lef_file}"')
         lines.append(f'      gds_file: "{s.gds_file}"')
         lines.append(f'      verilog_sim: "{s.verilog_sim}"')
+        if s.spice_file:
+            lines.append(f'      spice_file: "{s.spice_file}"')
         lines.append('      corner: {nmos: typical, pmos: typical, temperature: "25 C"}')
         lines.append('      supplies: {VDD: "1.80 V", GND: "0 V"}')
         lines.append('      provides: [{lib_type: sram, vt: svt}]')
