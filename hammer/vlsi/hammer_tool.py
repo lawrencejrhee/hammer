@@ -580,6 +580,7 @@ class HammerTool(metaclass=ABCMeta):
         else:
             self.first_step = new_steps[0]
         self.persistent_steps = p_steps
+        self.steps_after_pause = []  # type: List[HammerToolStep]
 
         # Run steps.
         prev_step = None  # type: Optional[HammerToolStep]
@@ -598,6 +599,7 @@ class HammerTool(metaclass=ABCMeta):
 
             if pause_step_pre and pause_step == step.name:
                 self.logger.info("Pausing tool execution before '{step}' due to pause hook".format(step=step.name))
+                self.steps_after_pause = new_steps[step_index:]
                 for s in new_steps[step_index:]:
                     self.logger.debug("Sub-step '{step}' skipped due to pause hook".format(step=s.name))
                 break
@@ -634,6 +636,7 @@ class HammerTool(metaclass=ABCMeta):
 
             if not pause_step_pre and pause_step == step.name:
                 self.logger.info("Pausing tool execution after '{step}' due to pause hook".format(step=step.name))
+                self.steps_after_pause = new_steps[step_index+1:]
                 for s in new_steps[step_index+1:]:
                     self.logger.debug("Sub-step '{step}' skipped due to pause hook".format(step=s.name))
                 break
