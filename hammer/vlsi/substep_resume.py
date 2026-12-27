@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from hammer.vlsi import legacy_hammer
+from hammer.vlsi.hooks import HookLocation
 
 MARKER_NAME = ".substep_resume.json"
 ENABLE_ENV_VAR = "HAMMER_SUBSTEP_RESUME"
@@ -100,7 +101,7 @@ def is_enabled(driver: Optional[Any] = None) -> bool:
 def _newest_log(rundir: str, log_name: str) -> Optional[str]:
     """The most recent tool log, accounting for Cadence-style rotation
     (genus.log, genus.log1, genus.log2, ...)."""
-    cands = glob.glob(os.path.join(rundir, log_name + "*"))
+    cands = glob.glob(os.path.join(glob.escape(rundir), log_name + "*"))
     cands = [c for c in cands if re.fullmatch(re.escape(log_name) + r"\d*", os.path.basename(c))]
     if not cands:
         return None
@@ -141,7 +142,7 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log", only_log: Op
     pat = _CONFIRM_RE.get(log_name)
     if pat is None:
         return []
-    cands = glob.glob(os.path.join(rundir, log_name + "*"))
+    cands = glob.glob(os.path.join(glob.escape(rundir), log_name + "*"))
     cands = [c for c in cands
              if re.fullmatch(re.escape(log_name) + r"\d*", os.path.basename(c))
              and only_log in (None, os.path.basename(c))]
@@ -302,7 +303,9 @@ def _own_checkpoints(rundir: str, log_name: str, marker: Optional[Dict[str, Any]
         for step, state in _new_checkpoints(rundir, log_name, marker).items():
             own.pop(step, None)
             own[step] = state
-    return {step: state for step, state in own.items() if _ck_state(rundir, step) == state}
+    # A hook may save databases of its own in the same way, but no step starts from them.
+    steps = marker.get("steps") or own
+    return {step: state for step, state in own.items() if step in steps and _ck_state(rundir, step) == state}
 
 
 def own_checkpoints(rundir: str, log_name: str = "genus.log") -> List[str]:
@@ -347,7 +350,7 @@ def _log_announcements(rundir: str, log_name: str) -> List[List[str]]:
     pat = _CONFIRM_RE.get(log_name)
     if pat is None:
         return []
-    cands = glob.glob(os.path.join(rundir, log_name + "*"))
+    cands = glob.glob(os.path.join(glob.escape(rundir), log_name + "*"))
     cands = [c for c in cands
              if re.fullmatch(re.escape(log_name) + r"\d*", os.path.basename(c))]
 
@@ -478,14 +481,28 @@ def note_fetched(rundir: str, rec: Dict[str, Any]) -> None:
 
 
 def _start_databases(rundir: str, start_step: Optional[str], start_inclusive: bool, log_name: str,
-                     step_names: Sequence[str]) -> Set[str]:
+                     steps: Sequence[str]) -> Set[str]:
     """The steps whose checkpoint a run may read that starts at start_step, or at the step after it."""
     if start_step is None:
         return set()
     if start_inclusive:
         return {start_step}
-    order = [*_log_announcements(rundir, log_name), list(step_names)]
+    order = [steps] if steps else _log_announcements(rundir, log_name)
     return {names[names.index(start_step) + 1] for names in order if start_step in names[:-1]}
+
+
+def _steps_with_hooks(step_names: Sequence[str], hooks: Sequence[Any]) -> List[str]:
+    """The steps from which a run with these hooks can start, in their order. Persistent steps are not among them."""
+    names = list(step_names)
+    for hook in hooks:
+        if hook.step is None or hook.target_name not in names:
+            continue
+        place = names.index(hook.target_name)
+        if hook.location == HookLocation.ReplaceStep:
+            names[place] = hook.step.name
+        elif hook.location in (HookLocation.InsertPreStep, HookLocation.InsertPostStep):
+            names.insert(place + (hook.location == HookLocation.InsertPostStep), hook.step.name)
+    return names
 
 
 def _stage_key(driver: Any, stage_tag: str) -> Optional[str]:
@@ -772,8 +789,9 @@ def ensure_step_checkpoint(driver: Any, stage_tag: str, rundir: str, step_name: 
     tool = getattr(driver, _STAGE_TOOL_ATTRS[stage_tag], None)
     if tool is not None and not _writes_checkpoints(tool):
         return True, "none needed"
-    names = [os.path.basename(p)[len("pre_"):] for p in glob.glob(os.path.join(rundir, "pre_*"))]
-    steps = {n for n in names if re.fullmatch(r"[A-Za-z0-9_]+", n) and _checkpoint_present(rundir, n)}
+    names = [os.path.basename(p)[len("pre_"):] for p in glob.glob(os.path.join(glob.escape(rundir), "pre_*"))]
+    known = (read_marker(rundir) or {}).get("steps") or names
+    steps = {n for n in names if n in known and re.fullmatch(r"[A-Za-z0-9_]+", n) and _checkpoint_present(rundir, n)}
     missing = f"there is no database pre_{step_name} in {rundir}"
     key = _stage_key(driver, stage_tag) if _db_enabled(driver) else None
     if key is not None:
@@ -863,7 +881,7 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
 def record_attempt(driver: Any, stage_tag: str, rundir: str,
                    resumed_from: Optional[str], start_step: Optional[str] = None,
                    start_inclusive: bool = True, log_name: str = "genus.log",
-                   step_names: Sequence[str] = ()) -> None:
+                   step_names: Sequence[str] = (), hooks: Sequence[Any] = ()) -> None:
     """Stamp the marker for the attempt that is about to run.
 
     ``own`` lists the checkpoints up to the start step that attempts with this
@@ -875,8 +893,10 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
     rundir from a copy. The stage key is null when it cannot be computed, or
     when the user chose a start step whose checkpoint is of other inputs: what
     such an attempt writes never counts.
+    ``steps`` names the steps of the tool and of its hooks.
     """
     try:
+        steps = _steps_with_hooks(step_names, hooks)
         key = _stage_key(driver, stage_tag)
         old = _load_marker(rundir)[1] or {}
         # it must not outlive a failed write, and an NFS client reads a directory anew after its own change
@@ -889,7 +909,7 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
         # configured) attempts pushed, without touching anyone else's
         history = [*old.get("key_history", []), old.get("stage_key")]
         if resumed_from is None:
-            starts = _start_databases(rundir, start_step, start_inclusive, log_name, step_names)
+            starts = _start_databases(rundir, start_step, start_inclusive, log_name, steps)
             if any(s not in own and s not in fetched and _checkpoint_present(rundir, s) for s in starts):
                 history.append(key)
                 key, own = None, {}
@@ -897,20 +917,21 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
                 own.popitem()
         history = [k for k in dict.fromkeys(history) if k not in (None, key)][-10:]
         write_marker(rundir, {"stage_key": None, "key_history": history})
-        steps = [name[len("pre_"):] for name in os.listdir(rundir) if re.fullmatch(r"pre_[A-Za-z0-9_]+", name)]
+        found = [name[len("pre_"):] for name in os.listdir(rundir) if re.fullmatch(r"pre_[A-Za-z0-9_]+", name)]
         write_marker(rundir, {
             "stage_key": key,
             "ts": time.time(),
             "resumed_from": resumed_from,
             "start": resumed_from or start_step,
+            "steps": steps,
             "second_try": bool(old and resumed_from and old.get("stage_key") == key
                                and old.get("resumed_from") == resumed_from),
             "key_history": history,
             "own": own,
-            "burned": [step for step in steps if step not in own],
+            "burned": [step for step in found if step not in own],
             "fetched": fetched,
             "logs": {name: _log_head(os.path.join(rundir, name)) for name in _tool_logs(rundir, log_name)},
-            "found": {step: _ck_state(rundir, step) for step in steps},
+            "found": {step: _ck_state(rundir, step) for step in found},
             "latest": _latest(rundir),
             "inode": os.stat(rundir).st_ino,
         })

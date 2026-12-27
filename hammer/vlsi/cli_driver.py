@@ -945,12 +945,15 @@ class CLIDriver:
                         driver.set_post_custom_syn_tool_hooks(HammerTool.make_start_stop_hooks(
                             HammerStartStopStep(step=resume_plan["step"], inclusive=True),
                             HammerStartStopStep(step=None, inclusive=False)))
+                    syn_hooks = driver.syn_tool.get_tool_hooks() + \
+                        fingerprints.tech_hooks(driver, "get_tech_syn_hooks", driver.syn_tool.name) + \
+                        list(extra_hooks or [])
                     substep_resume.record_attempt(
                         driver, "synthesis", driver.syn_tool.run_dir,
                         resume_plan["step"] if resume_plan else None,
                         start_step=self._explicit_start_step or self._explicit_after_step,
                         start_inclusive=self._explicit_after_step is None,
-                        log_name="genus.log", step_names=_steps)
+                        log_name="genus.log", step_names=_steps, hooks=syn_hooks)
                     last_run.goes_on = self._explicit_start_given or resume_plan is not None
                     from hammer.vlsi import error_scan
                     scans = []
@@ -962,10 +965,7 @@ class CLIDriver:
                     tool_ran: List[bool] = []
                     def run_syn() -> Tuple[bool, dict]:
                         tool_ran.append(True)
-                        return driver.run_synthesis(
-                            driver.syn_tool.get_tool_hooks() + \
-                            fingerprints.tech_hooks(driver, "get_tech_syn_hooks", driver.syn_tool.name) + \
-                            list(extra_hooks or []))
+                        return driver.run_synthesis(syn_hooks)
                     # write-ahead intent: mark needs-rerun BEFORE the tool runs.
                     # If this process dies uncatchably (SIGKILL, OOM, power),
                     # the master otherwise still claims the last commit and the
@@ -1120,12 +1120,15 @@ class CLIDriver:
                         driver.set_post_custom_par_tool_hooks(HammerTool.make_start_stop_hooks(
                             HammerStartStopStep(step=par_resume_plan["step"], inclusive=True),
                             HammerStartStopStep(step=None, inclusive=False)))
+                    par_hooks = driver.par_tool.get_tool_hooks() + \
+                        fingerprints.tech_hooks(driver, "get_tech_par_hooks", driver.par_tool.name) + \
+                        list(extra_hooks or [])
                     substep_resume.record_attempt(
                         driver, "par", driver.par_tool.run_dir,
                         par_resume_plan["step"] if par_resume_plan else None,
                         start_step=self._explicit_start_step or self._explicit_after_step,
                         start_inclusive=self._explicit_after_step is None,
-                        log_name="innovus.log", step_names=_steps)
+                        log_name="innovus.log", step_names=_steps, hooks=par_hooks)
                     last_run.goes_on = self._explicit_start_given or par_resume_plan is not None
                     from hammer.vlsi import error_scan
                     scans = []
@@ -1137,10 +1140,7 @@ class CLIDriver:
                     par_tool_ran: List[bool] = []
                     def run_par() -> Tuple[bool, dict]:
                         par_tool_ran.append(True)
-                        return driver.run_par(
-                            driver.par_tool.get_tool_hooks() + \
-                            fingerprints.tech_hooks(driver, "get_tech_par_hooks", driver.par_tool.name) + \
-                            list(extra_hooks or []))
+                        return driver.run_par(par_hooks)
                     # write-ahead intent: mark needs-rerun BEFORE the tool runs.
                     # If this process dies uncatchably (SIGKILL, OOM, power),
                     # the master otherwise still claims the last commit and the

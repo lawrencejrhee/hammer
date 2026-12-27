@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from hammer.config import HammerJSONEncoder
-from hammer.vlsi import CLIDriver, rtl_check, substep_resume
+from hammer.vlsi import CLIDriver, HammerTool, rtl_check, substep_resume
 from hammer.vlsi.substep_resume import MARKER_NAME, own_checkpoints, record_attempt
 
 
@@ -55,9 +55,12 @@ class TestRecordAttemptUnderANewKey:
         assert _record(rundir, start_step="init", start_inclusive=False,
                        step_names=["init", "a", "b", "c", "d", "e"]) is None
 
-    def test_after_step_takes_the_next_step_from_the_logs_too(self, rundir) -> None:
+    def test_after_step_takes_the_next_step_from_the_hooks_too(self, rundir) -> None:
+        def c(tool: HammerTool) -> bool:
+            return True
         (rundir / "pre_d").unlink()
-        assert _record(rundir, start_step="b", start_inclusive=False, step_names=["a", "b", "d", "e"]) is None
+        assert _record(rundir, start_step="b", start_inclusive=False, step_names=["a", "b", "d", "e"],
+                       hooks=[HammerTool.make_post_insertion_hook("b", c)]) is None
 
     def test_unannounced_from_step_reads_that_step(self, rundir) -> None:
         (rundir / "pre_x").write_text("fetched by id")

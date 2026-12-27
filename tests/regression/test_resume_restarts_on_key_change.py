@@ -72,6 +72,7 @@ def _crashed_attempt(tmp_path: Path, monkeypatch) -> Path:
             f"Finished exporting design database to file 'pre_{s}'\n" for s in ["step2", "step3"]))
         os.utime(rundir / "genus.log", (t + 20, t + 20))
         return False
+    dies.__name__ = "step3"
 
     with monkeypatch.context() as m:
         m.setattr(MockSynth, "step3", dies)
