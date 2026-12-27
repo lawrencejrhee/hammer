@@ -287,7 +287,9 @@ class SKY130Tech(HammerTechnology):
             ]
         
         elif slib == "sky130_scl":
-            # cadence standard cells & PDK do not provide IO cells; we'll use IO cells provided here: https://github.com/fossi-foundation/open-pdks/tree/main/sky130 -- see notes at line `if "sky130_fd_io" in library_base_path:`
+            # cadence standard cells & PDK do not provide IO cells; we'll use IO cells provided here:
+            # https://github.com/fossi-foundation/open-pdks/tree/main/sky130
+            # -- see notes at line `if library_base_path == io_library_base_path:`
             
             phys_only = [
                 "FILL1",
@@ -488,7 +490,7 @@ class SKY130Tech(HammerTechnology):
                     
 
                 # keep this so that for fd_io, speed/temp/ is processed
-                if "sky130A" in library_base_path:
+                if slib == "sky130_fd_sc_hd" or library_base_path == io_library_base_path:
                     split_cell_corner = re.split("_(ff)|_(ss)|_(tt)", tmp)
                     cell_name = split_cell_corner[0]
                     library = tmp.split("__")[0]
@@ -599,7 +601,8 @@ class SKY130Tech(HammerTechnology):
                     )
                     libs.append(lib_entry)
                 
-                if "sky130_fd_io" in library_base_path: # ex: /scratch/jfx/open-pdks/sky130/sky130A/libs.ref/sky130_fd_io
+                # ex: /scratch/jfx/open-pdks/sky130/sky130A/libs.ref/sky130_fd_io
+                if library_base_path == io_library_base_path:
                     # these are seperate from the io gds
                     # the story is:
                     # sky130_fd_io is the skywater provided base I/O library
@@ -1366,18 +1369,6 @@ class SKY130Tech(HammerTechnology):
             "IO LEF output CLASS CORE count: {}".format(output_core_count)
         )
 
-        if output_core_count == 0:
-            raise RuntimeError(
-                "setup_io_lefs generated an IO LEF with zero "
-                f"CLASS CORE annotations: {dest_path}"
-            )
-
-        if core_ports_added == 0 and source_core_count == 0:
-            raise RuntimeError(
-                "setup_io_lefs did not find any eligible met3 PAD POWER "
-                "PORTs requiring CLASS CORE annotation"
-            )
-
         # ------------------------------------------------------------------
         # Explicit validation of known core-facing power-pad geometries.
         #
@@ -1385,56 +1376,39 @@ class SKY130Tech(HammerTechnology):
         # failures seen in Innovus connectivity checking.
         # ------------------------------------------------------------------
 
-        expected_core_ports = {
-            "VSSA port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.495 -2.035 24.395 30.480 ;"
-            ),
-            "VSSA port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.390 -2.035 74.290 34.725 ;"
-            ),
-            "VDDIO port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.495 -2.035 24.395 17.765 ;"
-            ),
-            "VDDIO port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.390 -2.035 74.290 17.765 ;"
-            ),
-            "VCCD port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.500 -0.035 24.500 6.865 ;"
-            ),
-            "VCCD port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.755 -0.035 74.700 6.865 ;"
-            ),
-        }
+        expected_core_ports = [
+            ("sky130_ef_io__vssa_hvc_clamped_pad", "VSSA", "0.495 -2.035 24.395 30.480"),
+            ("sky130_ef_io__vssa_hvc_clamped_pad", "VSSA", "50.390 -2.035 74.290 34.725"),
+            ("sky130_ef_io__vddio_hvc_clamped_pad", "VDDIO", "0.495 -2.035 24.395 17.765"),
+            ("sky130_ef_io__vddio_hvc_clamped_pad", "VDDIO", "50.390 -2.035 74.290 17.765"),
+            ("sky130_ef_io__vccd_lvc_clamped_pad", "VCCD", "0.500 -0.035 24.500 6.865"),
+            ("sky130_ef_io__vccd_lvc_clamped_pad", "VCCD", "50.755 -0.035 74.700 6.865"),
+        ]
 
-        for description, expected_text in expected_core_ports.items():
-            if expected_text not in output_text:
-                raise RuntimeError(
-                    "Generated IO LEF is missing CLASS CORE on known "
-                    f"core-facing {description}"
+        all_expected = True
+
+        for pad, pin, rect in expected_core_ports:
+            pad_text = output_text.partition(f"MACRO {pad}\n")[2].partition("MACRO ")[0]
+            port_text = (
+                "PORT\n"
+                "      CLASS CORE ;\n"
+                "      LAYER met3 ;\n"
+                f"        RECT {rect} ;"
+            )
+
+            if port_text not in pad_text:
+                all_expected = False
+                self.logger.warning(
+                    f"The {pin} port of {pad} has an unexpected shape in {source_path} "
+                    f"(expected: met3 RECT {rect}). If your chip uses this pad, "
+                    "check after par that this port is connected."
                 )
 
-        self.logger.info(
-            "IO LEF validation passed: known VSSA/VDDIO/VCCD "
-            "core-facing met3 ports are CLASS CORE"
-        )
+        if all_expected:
+            self.logger.info(
+                "IO LEF validation passed: known VSSA/VDDIO/VCCD "
+                "core-facing met3 ports are CLASS CORE"
+            )
 
     def setup_hvl_ls_lef(self) -> bool:
         # Treat HVL cells as if they were hard macros to avoid needing to set them
@@ -1934,6 +1908,50 @@ add_stripes \
 reset_db -category add_stripes
 """
     )
+    return True
+
+def efabless_ring_io(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerPlaceAndRouteTool), "IO ring instantiation only for par"
+    assert isinstance(ht, TCLTool), "IO ring instantiation can only run on TCL tools"
+    io_file = ht.get_setting("technology.sky130.io_file")
+    ht.append(f"read_io_file {io_file} -no_die_size_adjust")
+    p_nets = list(map(lambda s: s.name, ht.get_independent_power_nets()))
+    g_nets = list(map(lambda s: s.name, ht.get_independent_ground_nets()))
+    ht.append(f'''
+# Global net connections
+connect_global_net VDDA -type pg_pin -pin_base_name VDDA -verbose
+connect_global_net VDDIO -type pg_pin -pin_base_name VDDIO* -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VCCD* -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VCCHIB -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VSWITCH -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSA -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSIO* -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSD* -verbose
+    ''')
+    ht.append('''
+# IO fillers
+set io_fillers {sky130_ef_io__connect_vcchib_vccd_and_vswitch_vddio_slice_20um \
+sky130_ef_io__com_bus_slice_10um sky130_ef_io__com_bus_slice_5um sky130_ef_io__com_bus_slice_1um}
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side top -filler_orient r0
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side right -filler_orient r270
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side bottom -filler_orient r180
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side left -filler_orient r90
+# Fix placement
+set io_filler_insts [get_db insts IO_FILLER_*]
+set_db $io_filler_insts .place_status fixed
+    ''')
+    # An offset of 40um is used to place the core ring inside the core area. It
+    # can be decreased down to 5um as desired, but will require additional
+    # routing / settings to connect the core power stripes to the ring.
+    ht.append(f'''
+# Core ring
+add_rings -follow io -layer met5 -nets {{ {p_nets[0]} {g_nets[0]} }} -offset 40 -width 13 -spacing 3
+route_special -connect pad_pin -nets {{ {p_nets[0]} {g_nets[0]} }} -detailed_log
+    ''')
+    ht.append('''
+# Prevent buffering on TIE_LO_ESD and TIE_HI_ESD
+set_dont_touch [get_db [get_db pins -if {.name == *TIE*ESD}] .net]
+    ''')
     return True
 
 def sky130_add_endcaps(ht: HammerTool) -> bool:

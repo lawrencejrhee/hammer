@@ -152,6 +152,9 @@ synthesis.yosys:
 
 par.inputs:
   gds_merge: true
+  gds_map_mode: manual
+  gds_map_file: "sky130_lefpin.map"
+  gds_map_file_meta: prependlocal
 
 par.openroad:  # openroad setup/files
   setrc_file: "extra/setRC.tcl"
