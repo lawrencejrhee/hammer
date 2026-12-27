@@ -76,13 +76,15 @@ def test_only_the_option_B_of_make_starts_an_unchanged_stage(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("blocks", [[""], ["-suba", "-subb", "-top"]], ids=["flat", "blocks"])
-def test_only_the_four_redo_recipes_force_and_the_mode_command_still_reads_them(tmp_path, blocks) -> None:
+def test_only_six_redo_recipes_force_and_the_mode_command_still_reads_them(tmp_path, blocks) -> None:
     from hammer.shell import project_mode
     p = Project(tmp_path / "vlsi", "make", blocks=len(blocks) > 1)
     p.type("make buildfile")
     text = (p.obj / "hammer.d").read_text()
-    forced = re.findall(r"^redo-(.+):\n\t.* \$\(HAMMER_EXTRA_ARGS\) --force --obj_dir \S+ (.+)$", text, re.M)
-    assert sorted(forced) == sorted((stage + block, stage + block) for stage in STAGES for block in blocks)
+    forced = re.findall(r"^redo-(.+):\n\t.* \$\(HAMMER_EXTRA_ARGS\) --force(?: --power_rundir \S+)? --obj_dir "
+                        r"\S+ (.+)$", text, re.M)
+    actions = {**{stage: stage for stage in STAGES}, "power-rtl": "power", "power-syn": "power"}
+    assert sorted(forced) == sorted((stage + block, actions[stage] + block) for stage in actions for block in blocks)
     assert text.count("--force") == len(forced)
     assert project_mode.moved_from(str(p.obj)) == ""
     assert project_mode.config_lists(str(p.obj)) == [[str(p.tools), str(p.root / "design.yml")]]

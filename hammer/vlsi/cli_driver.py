@@ -1431,6 +1431,10 @@ class CLIDriver:
                 else:
                     post_load_func_checked(driver)
                 assert driver.power_tool is not None, "load_power_tool was unsuccessful"
+                from hammer.vlsi import substep_resume
+                if substep_resume.is_enabled(driver):
+                    again = self.force_rerun or self._explicit_flow_control
+                    driver.power_tool.attr_setter("_saved_design", "renew" if again else "reuse")
                 success, output = driver.run_power(
                         driver.power_tool.get_tool_hooks() + \
                         driver.tech.get_tech_power_hooks(driver.power_tool.name) + \

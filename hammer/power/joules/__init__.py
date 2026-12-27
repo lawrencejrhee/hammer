@@ -5,8 +5,10 @@
 #
 #  See LICENSE for licence details.
 
+import contextlib
+import json
 import shutil
-from typing import List, Dict, Optional, Tuple
+from typing import Any, List, Dict, Optional, Tuple
 
 import os
 import errno
@@ -14,11 +16,13 @@ import re
 from textwrap import dedent
 from datetime import datetime
 
-from hammer.vlsi import HammerPowerTool, HammerToolStep, HammerToolHookAction, HammerTool, \
-                        MMMCCornerType, FlowLevel, PowerReport
+from hammer.vlsi import HammerPowerTool, HammerToolStep, HammerToolHookAction, HammerTool, HookLocation, \
+                        MMMCCornerType, FlowLevel, PowerReport, substep_resume
 from hammer.logging import HammerVLSILogging
 
 from hammer.common.cadence import CadenceTool
+
+from . import saved_design
 
 class Joules(HammerPowerTool, CadenceTool):
 
@@ -59,6 +63,92 @@ class Joules(HammerPowerTool, CadenceTool):
     @_step_transitions.setter
     def _step_transitions(self, value: List[Tuple[str, str]]) -> None:
         self.attr_setter("__step_transitions", value)
+
+    @property
+    def _design_note(self) -> str:
+        """What the design in pre_report_power was built from."""
+        return os.path.join(self.run_dir, "joules-design.json")
+
+    @property
+    def _design_saved(self) -> str:
+        """The file that Joules makes as soon as it has saved the design."""
+        return os.path.join(self.run_dir, "joules-design.saved")
+
+    @property
+    def _steps_up_to_report(self) -> List[str]:
+        """The steps up to report_power that have a database, or none when the run does not get from the start to it."""
+        steps = [step for _, step in self._step_transitions]
+        if "report_power" not in steps or self._step_transitions[0][0] != self.first_step.name:
+            return []
+        return steps[:steps.index("report_power") + 1]
+
+    def _design_inputs(self, commands: str) -> Dict[str, str]:
+        path = {**os.environ, **self.env_vars}.get("PATH")
+        joules = os.path.realpath(shutil.which(self.get_setting("power.joules.joules_bin"), path=path) or "")
+        return {**saved_design.inputs(commands, self.run_dir), "joules": f"{joules} {saved_design.digest(joules)}"}
+
+    def _design_databases(self) -> List[Any]:
+        return [substep_resume._ck_state(self.run_dir, step) for step in self._steps_up_to_report]
+
+    def run_persistent_step(self, pst: HammerToolHookAction, target_step: HammerToolStep) -> bool:
+        start = len(self.output)
+        done = super().run_persistent_step(pst, target_step)
+        if not self._steps_up_to_report:
+            self.attr_setter("_lasting", self.attr_getter("_lasting", []) + [(pst, self.output[start:])])
+        return done
+
+    def _go_on_from_saved_design(self) -> None:
+        """
+        Leave out the commands that build the design when an earlier run has saved it and nothing that it was built from
+        has changed. What stays is what a run from the step report_power does.
+        """
+        use, steps = self.attr_getter("_saved_design", ""), self._steps_up_to_report
+        end = next((i for i, text in enumerate(self.output, 1) if text.endswith("ln -sfn pre_report_power latest")), 0)
+        if not use or not steps or not end:
+            return
+        commands = "\n".join(self.output[:end])
+        try:
+            inputs = self._design_inputs(commands)
+        except saved_design.NotKnown as e:
+            self.logger.info(f"Joules builds the design in each run, as only Joules knows all that this brings in: {e}")
+            return
+        note = {}  # type: Dict[str, Any]
+        if use == "reuse":
+            with contextlib.suppress(OSError, ValueError), open(self._design_note) as f:
+                note = json.load(f)
+        if note:
+            changed = sorted({name for name, _ in set(note["inputs"].items()) ^ set(inputs.items())})
+            if changed:
+                self.logger.info(f"Joules builds the design again, as this has changed: {', '.join(changed[:5])}")
+            elif note["databases"] == self._design_databases():
+                self.logger.info("The design has not changed since the last run, so Joules goes on from the saved one.")
+                lasting = self.attr_getter("_lasting", [])
+                settings = [cmd for pst, cmds in lasting if pst.location == HookLocation.PersistentStep for cmd in cmds]
+                passed = [self.first_step.name, *steps[:-1]]
+                later = [cmd for pst, cmds in lasting if pst.location == HookLocation.PersistentPostStep or (
+                    pst.location == HookLocation.PersistentPreStep and pst.target_name not in passed) for cmd in cmds]
+                self.output[:end] = settings + ["read_db pre_report_power"] + later
+                self.attr_setter("_went_on", True)
+                return
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self._design_saved)
+        self.output.insert(end, f"close [open {{{self._design_saved}}} w]")
+        self.attr_setter("_built_from", (commands, inputs))
+
+    def _note_design(self, succeeded: bool) -> None:
+        """
+        Note what the design was built from that this run has saved, unless some of that was edited meanwhile. After a
+        failed run that went on from a saved design, the next one builds it again.
+        """
+        if self.attr_getter("_went_on", False) and not succeeded:
+            os.remove(self._design_note)
+        commands, inputs = self.attr_getter("_built_from", ("", {}))
+        databases = self._design_databases()
+        if inputs and all(databases) and os.path.exists(self._design_saved):
+            with contextlib.suppress(saved_design.NotKnown):
+                if self._design_inputs(commands) == inputs:
+                    with open(self._design_note, "w") as f:
+                        json.dump({"inputs": inputs, "databases": databases}, f, indent=1)
 
     def do_pre_steps(self, first_step: HammerToolStep) -> bool:
         assert super().do_pre_steps(first_step)
@@ -364,6 +454,7 @@ class Joules(HammerPowerTool, CadenceTool):
 
     def run_joules(self) -> bool:
         """Close out the power script and run Joules"""
+        self._go_on_from_saved_design()
         # Quit Joules
         self.append_script_end()
 
@@ -409,7 +500,9 @@ class Joules(HammerPowerTool, CadenceTool):
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
 
-        return self.check_script_end(output, joules_tcl_filename)
+        succeeded = self.check_script_end(output, joules_tcl_filename)
+        self._note_design(succeeded)
+        return succeeded
 
 def joules_global_settings(ht: HammerTool) -> bool:
     """Settings that need to be reapplied at every tool invocation"""
