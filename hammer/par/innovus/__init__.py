@@ -770,11 +770,12 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             shutil.copyfile(postRoute_v_gz, postRoute_ilm_v_gz)
 
             # Write output_ilms.
+            ilm_lef = os.path.join(self.run_dir, "{top}ILM.lef".format(top=self.top_module))
             self.output_ilms = [
                 ILMStruct(dir=self.ilm_dir_name, data_dir=ilm_data_dir, module=self.top_module,
-                          lef=os.path.join(self.run_dir, "{top}ILM.lef".format(top=self.top_module)),
+                          lef=ilm_lef,
                           gds=self.output_gds_filename,
-                          netlist=self.output_netlist_filename,
+                          netlist=self.write_ilm_netlist(ilm_lef),
                           sim_netlist=self.output_sim_netlist_filename,
                           sdcs=self.output_ilm_sdcs)
             ]
@@ -824,6 +825,44 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.logger.info("Did not run write_design")
 
         return True
+
+    def write_ilm_netlist(self, lef: str) -> str:
+        """Write the netlist that LVS of the parent reads, with the power pins in this block's LEF as ports."""
+        pins = []  # type: List[str]
+        if os.path.isfile(lef) and os.path.isfile(self.output_netlist_filename):
+            with open(lef, errors="surrogateescape") as f:
+                name = ""
+                for words in map(str.split, f):
+                    if words[:1] == ["PIN"]:
+                        name = words[1]
+                    elif words[:2] in (["USE", "POWER"], ["USE", "GROUND"]):
+                        pins.append(name)
+        if not pins:
+            return self.output_netlist_filename
+        ilm_netlist = os.path.join(self.run_dir, f"{self.top_module}ILM.lvs.v")
+        start = re.compile(rf"\s*module\s+{re.escape(self.top_module)}(?![\w$])")
+        with open(self.output_netlist_filename, errors="surrogateescape") as source, \
+                open(ilm_netlist, "w", errors="surrogateescape") as f:
+            header = ""
+            for line in source:
+                if not header and not start.match(line):
+                    f.write(line)
+                    continue
+                header += line
+                if ";" in line:
+                    break
+            ports = re.search(r"\((.*?)\)\s*;", header, re.S)
+            if ports:
+                old = ports.group(1).replace(",", " ").split()
+                new = [pin for pin in pins if pin not in old]
+                f.write(header[:ports.end(1)])
+                f.write("".join(f"{',' if old or i else ''}\n\t{pin}" for i, pin in enumerate(new)))
+                f.write(header[ports.end(1):ports.end()] + "".join(f"\n   inout {pin};" for pin in new))
+                f.write(header[ports.end():])
+            else:
+                f.write(header)
+            shutil.copyfileobj(source, f)
+        return ilm_netlist
 
     @property
     def output_gds_filename(self) -> str:
@@ -2801,6 +2840,14 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
 
     def power_straps(self) -> bool:
         """Place the power straps for the design."""
+        # The power specification is read while the blocks are expanded, so their own pins get their nets here
+        if self.hierarchical_mode.is_nonleaf_hierarchical() and \
+                self.get_setting("vlsi.inputs.power_spec_mode") in ("auto", "empty"):
+            nets = self.get_independent_power_nets() + self.get_independent_ground_nets()
+            net_of = {net.name: net.name for net in nets}
+            net_of.update({pin: net.name for net in nets for pin in net.pins or []})
+            for pin, name in net_of.items():
+                self.verbose_append(f"connect_global_net {name} -type pg_pin -pin_base_name {pin} -all")
         if self.use_python:
             power_straps_py = os.path.join(self.run_dir, "power_straps.py")
             self.write_contents_to_path("\n".join(self._build_power_straps_py()), power_straps_py)
