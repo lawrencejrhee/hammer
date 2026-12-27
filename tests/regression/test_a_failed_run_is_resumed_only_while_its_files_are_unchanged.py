@@ -213,7 +213,6 @@ def test_an_edit_counts_also_after_a_run_that_was_not_to_resume(flow, monkeypatc
     monkeypatch.setenv("HAMMER_SUBSTEP_RESUME", "0")
     assert flow.go(code=1) == ["step1", "step2"]
     monkeypatch.delenv("HAMMER_SUBSTEP_RESUME")
-    assert flow.go(code=1) == ["step1", "step2"]
     flow.does = RESULTS
     assert flow.go() == ["step2"]
 
@@ -246,7 +245,7 @@ def test_an_edit_of_what_only_a_run_in_another_folder_read_leaves_the_checkpoint
 
 
 @pytest.mark.parametrize("resume", ["1", "0"])
-def test_an_edit_clears_the_checkpoints_only_while_failed_runs_are_resumed(flow, monkeypatch, resume) -> None:
+def test_an_edit_clears_the_checkpoints_also_while_no_failed_run_is_resumed(flow, monkeypatch, resume) -> None:
     cleared = []
     monkeypatch.setattr(substep_resume, "clear_checkpoint_db", lambda driver, tag, **options: cleared.append(options))
     monkeypatch.setenv("HAMMER_SUBSTEP_RESUME", resume)
@@ -254,8 +253,8 @@ def test_an_edit_clears_the_checkpoints_only_while_failed_runs_are_resumed(flow,
     flow.go(code=1)
     flow.write("floor.tcl", "# two\n")
     assert flow.go(code=1) == ["step1", "step2"]
-    assert cleared == [{"rundir": str(flow.folder)}] * int(resume)
-    assert flow.found_design or resume == "1"
+    assert cleared == [{"rundir": str(flow.folder)}]
+    assert flow.found_design
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs a second process to kill")

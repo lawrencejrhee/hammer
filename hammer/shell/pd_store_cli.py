@@ -1027,13 +1027,13 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
     stage_tag, log_name = {"syn": ("synthesis", "genus.log"),
                            "par": ("par", "innovus.log")}[args.stage]
     key = args.key
+    marker = substep_resume.read_marker(args.rundir)
     if key is None:
-        marker = substep_resume.read_marker(args.rundir)
         key = marker.get("stage_key") if marker else None
     if not key:
         print("No resume marker in that rundir; pass --key explicitly.")
         return 1
-    confirmed = substep_resume.up_to_ceiling(args.rundir, log_name, substep_resume.read_marker(args.rundir),
+    confirmed = substep_resume.up_to_ceiling(args.rundir, log_name, marker,
                                              substep_resume.own_checkpoints(args.rundir, log_name))
     if not confirmed:
         print("No tool-confirmed checkpoints in that rundir; nothing trustworthy to push.")
@@ -1054,6 +1054,8 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
     print(f"Pushed pre_{step} ({size / 1e6:.1f} MB compressed) for stage "
           f"{stage_tag}. A rerun with matching inputs resumes from it; "
           f"see it with: studio checkpoints")
+    if marker and marker.get("stays_here"):
+        print("Its run read files that only the scripts name, so it fits only where those are the same.")
     return 0
 
 

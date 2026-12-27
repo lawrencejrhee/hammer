@@ -480,6 +480,14 @@ def note_fetched(rundir: str, rec: Dict[str, Any]) -> None:
     write_marker(rundir, marker)
 
 
+def keep_here(rundir: str) -> None:
+    """Upload no checkpoint of the attempt that the marker describes: its run reads files that the stage key does not
+    name, so nobody could tell whether they are the same elsewhere, or here after an edit."""
+    marker = _load_marker(rundir)[1]
+    if marker is not None and not marker.get("stays_here"):
+        write_marker(rundir, dict(marker, stays_here=True))
+
+
 def _start_databases(rundir: str, start_step: Optional[str], start_inclusive: bool, log_name: str,
                      steps: Sequence[str]) -> Set[str]:
     """The steps whose checkpoint a run may read that starts at start_step, or at the step after it."""
@@ -611,6 +619,10 @@ def push_checkpoint_db(driver: Any, stage_tag: str, rundir: str,
             return None
         step = confirmed[-1]
         if step == skip or marker is None or marker.get("stage_key") != key:
+            return step
+        if marker.get("stays_here"):
+            _log_info(driver, f"Checkpoint pre_{step} stays on this machine: its run read files that only the scripts "
+                              "name, and nothing would tell whether they are the same elsewhere.")
             return step
         path = os.path.join(rundir, "pre_" + step)
         # same floor measurement the local resume uses (checkpoint mtime span),
@@ -893,7 +905,8 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
     rundir from a copy. The stage key is null when it cannot be computed, or
     when the user chose a start step whose checkpoint is of other inputs: what
     such an attempt writes never counts.
-    ``steps`` names the steps of the tool and of its hooks.
+    ``steps`` names the steps of the tool and of its hooks. ``stays_here`` is true
+    while the checkpoints are made of files that the stage key does not name.
     """
     try:
         steps = _steps_with_hooks(step_names, hooks)
@@ -924,6 +937,7 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
             "resumed_from": resumed_from,
             "start": resumed_from or start_step,
             "steps": steps,
+            "stays_here": bool(own) and old.get("stays_here", False),
             "second_try": bool(old and resumed_from and old.get("stage_key") == key
                                and old.get("resumed_from") == resumed_from),
             "key_history": history,

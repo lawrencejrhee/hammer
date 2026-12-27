@@ -896,6 +896,8 @@ class CLIDriver:
                     last_run = LastRun(driver, "syn", driver.syn_tool.run_dir, record, fingerprinted)
                     if not self._explicit_start_given:
                         last_run.start_over_if_changed("synthesis")
+                    if self.force_rerun:
+                        last_run.force("synthesis")
                     last_run.watch(driver.syn_tool)
                     # Resume a previous partial run from its last tool-confirmed
                     # checkpoint (write_db pre_<step>), unless the user gave
@@ -1075,6 +1077,8 @@ class CLIDriver:
                     last_run = LastRun(driver, "par", driver.par_tool.run_dir, record, fingerprinted)
                     if not self._explicit_start_given:
                         last_run.start_over_if_changed("par")
+                    if self.force_rerun:
+                        last_run.force("par")
                     last_run.watch(driver.par_tool)
                     # Resume a previous partial par run from its last completed
                     # checkpoint (write_db pre_<step> directory), unless the user

@@ -280,10 +280,11 @@ class LastRun:
         self._path = os.path.join(folder, f".{os.path.splitext(name)[0]}.{prefix}-last-run.json")
         inside = self._real_run_dir.startswith(self._obj_dir + os.sep)
         self._folder = os.path.relpath(self._real_run_dir, self._obj_dir) if inside else self._real_run_dir
-        self._last_folder, notes = self._load()
+        self._last_folder, notes, self._forced = self._load()
         self._last_note: Dict[str, Any] = notes.get(self._last_folder, {})
         self._note: Dict[str, Any] = notes.get(self._folder, {})
         self._outdated = any(note.get("outdated") for note in (self._note, self._last_note))
+        self._key: Optional[str] = None
         self._failure: Optional[str] = None
         self._start = 0
         self._noted = False
@@ -299,32 +300,43 @@ class LastRun:
         self._tool: Any = None
         self._made: Set[str] = set((self._note or self._last_note).get("made", ()))
 
-    def _load(self) -> Tuple[str, Dict[str, Dict[str, Any]]]:
-        """The folder of the last run and the notes of all run folders."""
+    def _load(self) -> Tuple[str, Dict[str, Dict[str, Any]], List[str]]:
+        """The folder of the last run, the notes of all run folders, and the stage keys that force was called for."""
         try:
             with open(self._path) as f:
                 data = json.load(f)
             if all(isinstance(n["results"], dict) and isinstance(n["read"], dict) and isinstance(n["made"], list)
                    and "finished" in n and "ended" in n for n in data["runs"].values()):
-                return str(data["last"]), data["runs"]
+                return str(data["last"]), data["runs"], list(data.get("forced", ()))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        return "", {}
+        return "", {}, []
+
+    @staticmethod
+    def _write(path: str, content: Dict[str, Any]) -> None:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(content, f, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
 
     def _save(self, finished: bool, results: Optional[Dict[str, Any]] = None) -> None:
         notes = {folder: note for folder, note in self._load()[1].items() if os.path.isdir(self._find(folder))}
+        if finished:
+            self._forced = [key for key in self._forced if key != self._key]
         read, earlier = self._read or {}, self._read_earlier
         if finished:
-            read = {**earlier, **read} if self.goes_on else read
+            read = {**earlier, **read}
         else:
             read = {**read, **earlier}
         notes[self._folder] = {"finished": finished, "ended": self._ended, "outdated": self._outdated and not finished,
                                "read": read, "results": self._earlier_results if results is None else results,
                                "made": sorted(self._made)}
-        tmp = f"{self._path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"last": self._folder, "runs": notes}, f, indent=1)
-        os.replace(tmp, self._path)
+        self._write(self._path, {"last": self._folder, "runs": notes, "forced": self._forced})
 
     def _name(self, path: str) -> str:
         """path as noted: from the build folder if it lies there or in a working folder around that, and from another
@@ -394,21 +406,28 @@ class LastRun:
     def start_over_if_changed(self, stage_tag: str) -> None:
         """When a file that a run read has changed, its checkpoints do not count, nor does a cached result until a run
         has finished."""
+        from hammer.vlsi import substep_resume
         self._wants_new_results = True
         here = self._change(self._note)
         if here is None and self._change(self._last_note) is None:
             return
         self._outdated = True
-        from hammer.vlsi import substep_resume
-        if not substep_resume.is_enabled(self._driver):
-            self._read_earlier = dict(self._note.get("read", {}))
+        if here is None:
             return
+        if not self._note["finished"] and substep_resume.is_enabled(self._driver):
+            self._driver.log.warning(f"{here}, so {self._prefix} starts from its first step. To go on from a later "
+                                     "step all the same, use --from_step.")
         substep_resume.clear_checkpoint_db(self._driver, stage_tag, rundir=self._run_dir)
-        if here is not None:
-            if not self._note["finished"]:
-                self._driver.log.warning(f"{here}, so {self._prefix} starts from its first step. To go on from a later "
-                                         "step all the same, use --from_step.")
-            substep_resume.clean_checkpoints(self._run_dir)
+        substep_resume.clean_checkpoints(self._run_dir)
+
+    def force(self, stage_tag: str) -> None:
+        """Take no result that the cache keeps for the present settings until a run with them has finished."""
+        from hammer.vlsi import substep_resume
+        key = substep_resume._stage_key(self._driver, stage_tag)
+        last, runs, forced = self._load()
+        if key is not None:
+            self._forced = [*(k for k in forced if k != key), key][-20:]
+            self._try(lambda: self._write(self._path, {"last": last, "runs": runs, "forced": self._forced}))
 
     def watch(self, tool: Any) -> None:
         """Note what the programs that tool starts from now on read, and whether they end well."""
@@ -464,6 +483,7 @@ class LastRun:
             self._read = {}
             if self.goes_on:
                 self._read_earlier = dict((self._note or self._last_note).get("read", {}))
+        by_name = any(self._read_earlier.values())
         config = self._driver.database.get_config()
         rtl = [os.path.abspath(p) for p in config.get(fingerprints.RTL_KEY) or [] if isinstance(p, str)]
         elaborated = re.fullmatch("[0-9a-f]{64}", str(config.get("vlsi.rtl_fingerprint_sha256"))) is not None
@@ -493,6 +513,10 @@ class LastRun:
             # Unless the scripts only read it, a file that a run may have made is an output.
             output = noted in self._made and (use == 0 or use & _WRITTEN)
             (self._perhaps_read if output else self._read).setdefault(noted, digest)
+            by_name = by_name or bool(use & _PULLED_IN) or (digest != "" and not output)
+        if by_name:
+            from hammer.vlsi import substep_resume
+            substep_resume.keep_here(self._run_dir)
         self._read.update((f"${name}", self._now(f"${name}")) for name in variables.all_names())
         self._ended = False
         self._save(finished=False)
@@ -522,7 +546,9 @@ class LastRun:
                      accept: Callable[[], bool], force_local: bool = False,
                      **options: Any) -> Tuple[bool, Dict[str, Any]]:
         """pd_cache.cache_or_run, which here restores no result of other files and stores none of a failed program."""
-        from hammer.vlsi import pd_cache
+        from hammer.vlsi import pd_cache, substep_resume
+        if self._forced:
+            self._key = substep_resume._stage_key(driver, stage_tag)
 
         def run() -> Tuple[bool, Dict[str, Any]]:
             success, output = run_fn()
@@ -536,8 +562,8 @@ class LastRun:
                 self._driver.log.error(f"{self._unwritten[0]} is still that of an earlier run.")
                 return False, output
             return success, output
-        return pd_cache.cache_or_run(driver, stage_tag, run_fn=run, force_local=force_local or self._outdated,
-                                     accept=lambda: accept() and self._failure is None, **options)
+        return pd_cache.cache_or_run(driver, stage_tag, run_fn=run, accept=lambda: accept() and self._failure is None,
+                                     force_local=force_local or self._outdated or self._key in self._forced, **options)
 
     def _main_results(self, output: Dict[str, Any]) -> List[str]:
         return list(_strings(output.get({"syn": "synthesis.outputs.output_files",
