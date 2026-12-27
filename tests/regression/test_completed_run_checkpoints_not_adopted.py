@@ -49,12 +49,13 @@ class TestCompletedRunAfterKeyChange:
         (tmp_path / "syn-output.json").write_text("{}")
         os.utime(tmp_path / "syn-output.json", (2000, 2000))
 
-    def test_new_inputs_drop_the_completed_runs_checkpoints(self, tmp_path, key) -> None:
+    def test_new_inputs_do_not_adopt_the_completed_runs_checkpoints(self, tmp_path, key) -> None:
         self._completed(tmp_path)
         key["key"] = "K2"
         assert _plan(tmp_path) is None
         _start(tmp_path, None)
-        assert _present(tmp_path) == []
+        assert _present(tmp_path) == ["a", "b", "c"]
+        assert _plan(tmp_path) is None
 
     def test_burned_ladder_never_reaches_the_old_inputs(self, tmp_path, key) -> None:
         self._completed(tmp_path)
@@ -81,8 +82,9 @@ class TestCompletedRunAfterKeyChange:
         key["key"] = "K2"
         assert _plan(tmp_path) is None
         _start(tmp_path, None)
-        assert _present(tmp_path) == []
         assert json.loads((tmp_path / MARKER_NAME).read_text())["stage_key"] == "K2"
+        monkeypatch.delenv("HAMMER_SUBSTEP_RESUME")
+        assert _plan(tmp_path) is None
 
 
 def _fixed_digest(paths, include_dirs=(), defines=(), top_module=None):
@@ -125,7 +127,7 @@ def _run(tmp_path: Path, action: str, *flags: str) -> int:
     return cm.value.code
 
 
-def test_syn_after_a_config_change_drops_the_completed_runs_checkpoints(tmp_path, cli) -> None:
+def test_syn_after_a_config_change_does_not_adopt_the_completed_runs_checkpoints(tmp_path, cli) -> None:
     _config(tmp_path)
     assert _run(tmp_path, "syn") == 0
     rundir = tmp_path / "obj" / "syn-rundir"
@@ -135,5 +137,6 @@ def test_syn_after_a_config_change_drops_the_completed_runs_checkpoints(tmp_path
     os.utime(rundir / "syn-output.json", (t + 100, t + 100))
     _config(tmp_path, **{"synthesis.mocksynth.step3": "changed"})
     assert _run(tmp_path, "syn") == 0
-    assert _present(rundir) == []
+    assert _present(rundir) == ["step2", "step3", "step4"]
+    assert substep_resume.own_checkpoints(str(rundir)) == []
     assert json.loads((rundir / MARKER_NAME).read_text())["stage_key"] != old_key

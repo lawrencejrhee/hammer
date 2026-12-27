@@ -209,7 +209,7 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
         last = done = None
         while not stop.wait(interval):
             try:
-                confirmed = substep_resume.confirmed_checkpoints(rundir, log_name)
+                confirmed = substep_resume.own_checkpoints(rundir, log_name)
                 # stamp cumulative tool CPU beside every checkpoint we see, so
                 # a later resume can price the steps it skips in CPU as well as
                 # wall time (checkpoint mtimes only carry the latter)
@@ -217,7 +217,7 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
                 if cpu_now is not None:
                     for step in confirmed:
                         stamp = Path(rundir) / f"pre_{step}.cpustamp"
-                        if not stamp.exists():
+                        if not stamp.exists() or stamp.stat().st_mtime < substep_resume._ck_mtime(rundir, step):
                             try:
                                 stamp.write_text(f"{cpu_now:.3f}\n")
                             except OSError:

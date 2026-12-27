@@ -931,6 +931,7 @@ class CLIDriver:
                     if self.force_rerun and not self._explicit_start_given:
                         # force means recompute: stale checkpoints must not
                         # seed a resume of the run after this one either
+                        substep_resume.clear_checkpoint_db(driver, "synthesis", rundir=driver.syn_tool.run_dir)
                         substep_resume.clean_checkpoints(driver.syn_tool.run_dir)
                     if not self.force_rerun and not self._explicit_flow_control:
                         resume_plan = substep_resume.plan_resume(
@@ -996,6 +997,9 @@ class CLIDriver:
                             driver, "synthesis", driver.syn_tool.run_dir,
                             "genus.log", module=resume_module)
                         raise
+                    finally:
+                        if resume_plan is not None:
+                            driver.set_post_custom_syn_tool_hooks([])
                     if not success:
                         driver.database.revert_rerun(stage = "syn", filename = record)
                         driver.log.error("Synthesis tool did not succeed")
@@ -1102,6 +1106,7 @@ class CLIDriver:
                                 "from the database for the requested start step.")
                     par_resume_plan = None
                     if self.force_rerun and not self._explicit_start_given:
+                        substep_resume.clear_checkpoint_db(driver, "par", rundir=driver.par_tool.run_dir)
                         substep_resume.clean_checkpoints(driver.par_tool.run_dir)
                     if not self.force_rerun and not self._explicit_flow_control:
                         par_resume_plan = substep_resume.plan_resume(
@@ -1161,6 +1166,9 @@ class CLIDriver:
                             driver, "par", driver.par_tool.run_dir,
                             "innovus.log", module=par_resume_module)
                         raise
+                    finally:
+                        if par_resume_plan is not None:
+                            driver.set_post_custom_par_tool_hooks([])
                     if not success:
                         driver.database.revert_rerun(stage = "par", filename = record)
                         driver.log.error("Place-and-route tool did not succeed")

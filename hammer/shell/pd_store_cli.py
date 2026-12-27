@@ -1033,10 +1033,8 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
     if not key:
         print("No resume marker in that rundir; pass --key explicitly.")
         return 1
-    confirmed = substep_resume.confirmed_checkpoints(args.rundir, log_name)
-    ceiling = substep_resume._RESUME_CEILING.get(log_name)
-    if ceiling and ceiling in confirmed:
-        confirmed = confirmed[: confirmed.index(ceiling) + 1]
+    confirmed = substep_resume.up_to_ceiling(args.rundir, log_name, substep_resume.read_marker(args.rundir),
+                                             substep_resume.own_checkpoints(args.rundir, log_name))
     if not confirmed:
         print("No tool-confirmed checkpoints in that rundir; nothing trustworthy to push.")
         return 1
@@ -1067,12 +1065,14 @@ def _cmd_checkpoints_fetch(args: argparse.Namespace) -> int:
     after a config change, where the automatic key-matched fetch won't fire.
     """
     from pathlib import Path
-    from hammer.vlsi import pd_store
+    from hammer.vlsi import pd_store, substep_resume
     rec = pd_store.fetch_checkpoint(ckpt_id=args.id)
     if rec is None:
         print(f"No checkpoint with id {args.id}.")
         return 1
     dest = pd_store.materialize_checkpoint(rec, Path(args.dest))
+    if substep_resume.read_marker(args.dest) is not None:
+        substep_resume.note_fetched(args.dest, rec)
     print(f"Wrote {dest} ({rec['size_bytes'] / 1e6:.1f} MB compressed, "
           f"stage {rec['stage']}, step {rec['step']}).")
     print(f"Continue with: --from_step {rec['step']} (or the DAG From-step field).")

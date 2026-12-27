@@ -32,12 +32,13 @@ def _plan(rundir):
     return plan_resume(None, "synthesis", str(rundir), "syn-output.json", "genus.log")
 
 
-def test_corrupt_marker_cleans_and_restarts(tmp_path, key) -> None:
+def test_corrupt_marker_restarts(tmp_path, key) -> None:
     _crashed_attempt(tmp_path)
     assert _plan(tmp_path) is None
-    assert _present(tmp_path) == []
     record_attempt(None, "synthesis", str(tmp_path), None)
     assert json.loads((tmp_path / MARKER_NAME).read_text())["stage_key"] == "K"
+    assert _present(tmp_path) == ["pre_a", "pre_b"]
+    assert _plan(tmp_path) is None
 
 
 def test_corrupt_marker_still_resumes_from_the_database(tmp_path, key, monkeypatch) -> None:
@@ -50,5 +51,5 @@ def test_corrupt_marker_still_resumes_from_the_database(tmp_path, key, monkeypat
     monkeypatch.setattr(substep_resume, "_db_fallback_plan", fetch)
     assert _plan(tmp_path)["step"] == "a"
     record_attempt(None, "synthesis", str(tmp_path), "a")
-    assert _present(tmp_path) == ["pre_a"]
+    assert _present(tmp_path) == ["pre_a", "pre_b"]
     assert (tmp_path / "pre_a").read_text() == "db a from the database"

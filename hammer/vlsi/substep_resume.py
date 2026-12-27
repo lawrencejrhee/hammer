@@ -19,9 +19,15 @@ Trust rules, in order:
     tool died inside of is never trusted.
   * The marker file's stage key (the same config+RTL fingerprint the PD cache
     uses) must match the current inputs. A mismatch means the checkpoints
-    describe a different design state: they are deleted and the run starts
-    from scratch. When the key cannot be computed or the marker file cannot
-    be opened, nothing is resumed and nothing is deleted.
+    describe a different design state: the run starts from scratch. When the
+    key cannot be computed or the marker file cannot be opened, nothing is
+    resumed.
+  * No checkpoint is deleted, so a rundir can hold checkpoints of other inputs
+    and of people. Only those count that the last attempt wrote, and those up to
+    its start step that attempts with the same stage key wrote before: the
+    marker describes what the rundir held when the attempt began and the
+    checkpoints that its tool had written when it ended. Files are compared
+    with that description (times and sizes), never with the clock.
   * After a resumed run that left no later checkpoint to go on from, the next
     attempt starts at the first step. A database does not hold what the Tcl of
     an earlier step set, so only a full run may get past the failing step. A
@@ -35,10 +41,12 @@ win over auto-resume. Gate with ``vlsi.substep_resume.enabled`` or
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -56,7 +64,8 @@ DB_ENABLE_SETTING_KEY = "vlsi.substep_resume.db_checkpoints"
 #   innovus prints when a write STARTS; completion is inferred (see
 #   confirmed_checkpoints): a later write starting means the earlier one
 #   finished, and the newest write is trusted only if the `latest` symlink
-#   (repointed by the script right after write_db returns) points at it.
+#   (repointed by the script right after write_db returns) points at it, or
+#   at the post_<step> that ends a run which was told to stop.
 _CONFIRM_RE = {
     "genus.log": re.compile(r"Finished exporting design database to file 'pre_([A-Za-z0-9_]+)'"),
     "innovus.log": re.compile(r"Writing Binary DB to pre_([A-Za-z0-9_]+)/"),
@@ -109,8 +118,8 @@ def _checkpoint_present(rundir: str, step: str) -> bool:
         return False
 
 
-def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
-                          since: Optional[float] = None) -> List[str]:
+def confirmed_checkpoints(rundir: str, log_name: str = "genus.log", only_log: Optional[str] = None,
+                          old_latest: Optional[List[Any]] = None) -> List[str]:
     """Step names whose pre_<step> checkpoint the tool confirmed writing, in
     log order, filtered to checkpoints still present with content.
 
@@ -118,23 +127,23 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
     is inferred: every write except the last is complete because a later write
     began after it; the last one counts only if the `latest` symlink points at
     it, since the generated script repoints `latest` immediately after
-    write_db returns.
+    write_db returns, or at post_<step>, which it writes at its end.
 
     Confirmations are collected across ALL log rotations, not just the newest:
     a resume attempt that dies loading its checkpoint confirms nothing in its
     own log, but the checkpoints proven by earlier attempts are still on disk
-    and still valid (a stage-key change deletes them, so presence plus the
-    marker key check is sufficient). A log vouches only for checkpoints no
-    newer than itself (or than ``latest``, for the write that link confirms).
-    The result is ordered by checkpoint mtime, oldest first, which is
-    completion order. With ``since``, only logs and checkpoints modified
-    after that time count."""
+    and still valid (own_checkpoints leaves out those of other inputs). A log
+    vouches only for checkpoints no newer than itself (or than ``latest``, for
+    the write that link confirms). The result is ordered by checkpoint mtime,
+    oldest first, which is completion order. With ``only_log``, no other log
+    counts. A ``latest`` link that is still ``old_latest`` confirms nothing."""
     pat = _CONFIRM_RE.get(log_name)
     if pat is None:
         return []
     cands = glob.glob(os.path.join(rundir, log_name + "*"))
     cands = [c for c in cands
-             if re.fullmatch(re.escape(log_name) + r"\d*", os.path.basename(c))]
+             if re.fullmatch(re.escape(log_name) + r"\d*", os.path.basename(c))
+             and only_log in (None, os.path.basename(c))]
     if not cands:
         return []
     target = None
@@ -144,6 +153,8 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
         latest_mtime = os.lstat(os.path.join(rundir, "latest")).st_mtime
     except OSError:
         pass
+    if old_latest is not None and _latest(rundir) == old_latest:
+        target = None
     def _log_mtime(path: str) -> float:
         try:
             return os.path.getmtime(path)
@@ -153,8 +164,6 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
     vouched: Dict[str, float] = {}
     for log in sorted(cands, key=_log_mtime):
         log_mtime = _log_mtime(log)
-        if since is not None and log_mtime <= since:
-            continue
         names: List[str] = []
         try:
             with open(log, errors="ignore") as fh:
@@ -167,7 +176,7 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
         last_vouch = log_mtime
         # the drop-the-last-announced rule applies per attempt (per log)
         if names and log_name in _INFER_COMPLETION:
-            if target != "pre_" + names[-1]:
+            if target not in ("pre_" + names[-1], "post_" + names[-1]):
                 names = names[:-1]
             elif latest_mtime is not None:
                 last_vouch = max(log_mtime, latest_mtime)
@@ -178,27 +187,141 @@ def confirmed_checkpoints(rundir: str, log_name: str = "genus.log",
                 announced.append(n)
             v = last_vouch if i == len(names) - 1 else log_mtime
             vouched[n] = max(vouched.get(n, v), v)
-    present = [n for n in announced
-               if _checkpoint_present(rundir, n) and _ck_mtime(rundir, n) <= vouched[n]]
-    if since is not None:
-        present = [n for n in present if _ck_mtime(rundir, n) > since]
-
+    times = {n: _ck_mtime(rundir, n) for n in announced if _checkpoint_present(rundir, n)}
     # completion order: checkpoint mtime, announced order as the tiebreak
     # (synthetic same-second writes, coarse filesystems)
-    def _ck_key(n: str):
-        try:
-            mt = os.path.getmtime(os.path.join(rundir, "pre_" + n))
-        except OSError:
-            mt = 0.0
-        return (mt, announced.index(n))
-    return sorted(present, key=_ck_key)
+    return sorted((n for n in times if times[n] <= vouched[n]), key=lambda n: times[n])
+
+
+def _ck_files(rundir: str, step: str) -> List[os.stat_result]:
+    """The files of pre_<step>. A directory that is written again in place keeps its own time, so its files count."""
+    top = os.path.join(rundir, "pre_" + step)
+    files = [os.lstat(os.path.join(parent, name)) for parent, _, names in os.walk(top) for name in names]
+    return [f for f in files if stat.S_ISREG(f.st_mode)] or [os.stat(top)]
 
 
 def _ck_mtime(rundir: str, step: str) -> float:
+    """The time of the newest file, or infinity while the files change."""
     try:
-        return os.path.getmtime(os.path.join(rundir, "pre_" + step))
+        return max(f.st_mtime for f in _ck_files(rundir, step))
     except OSError:
-        return 0.0
+        return float("inf")
+
+
+def _ck_state(rundir: str, step: str) -> Optional[List[int]]:
+    """[time of the newest file in seconds, bytes, sum of the times of all files], which tells pre_<step> from another
+    checkpoint of that name."""
+    try:
+        files = _ck_files(rundir, step)
+    except OSError:
+        return None
+    times = [int(f.st_mtime) for f in files]
+    return [max(times), sum(f.st_size for f in files), sum(times)]
+
+
+def _latest(rundir: str) -> Optional[List[Any]]:
+    """[target, time in seconds] of the ``latest`` link."""
+    link = os.path.join(rundir, "latest")
+    try:
+        return [os.readlink(link), int(os.lstat(link).st_mtime)]
+    except OSError:
+        return None
+
+
+def _tool_logs(rundir: str, log_name: str) -> List[str]:
+    """The names of all tool logs, in the order in which the tool numbers them."""
+    names = os.listdir(rundir) if os.path.isdir(rundir) else []
+    return sorted((n for n in names if re.fullmatch(re.escape(log_name) + r"\d*", n)),
+                  key=lambda n: int(n[len(log_name):] or 0))
+
+
+def _log_head(path: str, size: Optional[int] = None) -> List[Any]:
+    """[size, digest of the first 64 KiB] of a tool log, or of its first size bytes. A log begins with the time and the
+    process of its tool, so no two runs write the same one. A log that cannot be read counts as empty."""
+    head = b""
+    try:
+        with open(path, "rb") as fh:
+            end = os.fstat(fh.fileno()).st_size
+            size = end if size is None else min(size, end)
+            head = fh.read(min(size, 1 << 16))
+    except OSError:
+        size = 0
+    return [size, hashlib.sha256(head).hexdigest()]
+
+
+def _announces(path: str, log_name: str, size: int = 0) -> bool:
+    """Whether a tool log names a checkpoint in a line that ends after its first size bytes."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - 1000))
+            return any(fh.tell() > size and _CONFIRM_RE[log_name].search(line.decode("latin-1")) for line in fh)
+    except OSError:
+        return False
+
+
+def _new_checkpoints(rundir: str, log_name: str, marker: Dict[str, Any]) -> Dict[str, Any]:
+    """The checkpoints that the marker's attempt wrote, {step: _ck_state}, oldest first.
+
+    An attempt starts its tool once, so only the first new log is its own. When another log names checkpoints that it
+    did not name when the attempt began, a second tool writes or wrote here, and nothing counts. Neither does what the
+    attempt found here, checkpoints and the ``latest`` link, nor a checkpoint that was put here after the tool's last
+    word: a copy keeps the times of its files, but not their change times. In a copy of the rundir all change times are
+    new, so nothing counts there."""
+    new, writing = [], []
+    for name in _tool_logs(rundir, log_name):
+        path = os.path.join(rundir, name)
+        noted = marker["logs"].get(name)
+        if noted is None or _log_head(path, noted[0]) != noted:
+            new.append(name)
+            noted = [0]
+        if _announces(path, log_name, noted[0]):
+            writing.append(name)
+    if not writing or writing != new[:1] or os.stat(rundir).st_ino != marker["inode"]:
+        return {}
+    last_word = max(os.lstat(path).st_ctime for path in (os.path.join(rundir, name) for name in (new[0], "latest"))
+                    if os.path.lexists(path))
+    states = {step: _ck_state(rundir, step)
+              for step in confirmed_checkpoints(rundir, log_name, new[0], marker["latest"])
+              if max(f.st_ctime for f in _ck_files(rundir, step)) <= last_word}
+    return {step: state for step, state in states.items() if state != marker["found"].get(step)}
+
+
+def _own_checkpoints(rundir: str, log_name: str, marker: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The checkpoints that attempts with the marker's stage key wrote, {step: _ck_state}, oldest first. Without a
+    marker, every confirmed one. A marker without this list does not tell when the user chose the start step, so none
+    counts when its attempt kept an earlier one."""
+    if marker is None or "own" not in marker:
+        confirmed = confirmed_checkpoints(rundir, log_name)
+        if marker is not None and not marker.get("resumed_from") \
+                and any(_ck_mtime(rundir, step) < int(marker.get("ts", 0)) for step in confirmed):
+            return {}
+        return {step: _ck_state(rundir, step) for step in confirmed}
+    own = dict(marker["own"])
+    if "progress" not in marker:
+        for step, state in _new_checkpoints(rundir, log_name, marker).items():
+            own.pop(step, None)
+            own[step] = state
+    return {step: state for step, state in own.items() if _ck_state(rundir, step) == state}
+
+
+def own_checkpoints(rundir: str, log_name: str = "genus.log") -> List[str]:
+    """The steps whose checkpoint counts for a resume or an upload, oldest first."""
+    return list(_own_checkpoints(rundir, log_name, _load_marker(rundir)[1]))
+
+
+def up_to_ceiling(rundir: str, log_name: str, marker: Optional[Dict[str, Any]], own: List[str]) -> List[str]:
+    """The own checkpoints that a resume may start from: none past the resume ceiling.
+
+    The marker lists them in step order, the logs of a rundir without one name them in that order, and a run that
+    starts at the ceiling writes only later ones."""
+    ceiling = _RESUME_CEILING.get(log_name)
+    orders = [announced_order(rundir, log_name)]
+    if marker is not None and "own" in marker:
+        orders = [own, *orders, [marker.get("start")]]
+    for order in orders:
+        if ceiling and ceiling in order:
+            return [step for step in own if step in order[: order.index(ceiling) + 1]]
+    return own
 
 
 def announced_order(rundir: str, log_name: str = "genus.log") -> List[str]:
@@ -300,11 +423,6 @@ def write_marker(rundir: str, data: Dict[str, Any]) -> None:
                 pass
 
 
-def _checkpoint_paths(rundir: str) -> List[str]:
-    return [p for p in glob.glob(os.path.join(rundir, "pre_*"))
-            if re.fullmatch(r"pre_[A-Za-z0-9_]+", os.path.basename(p))]
-
-
 def _remove_checkpoint(path: str) -> None:
     try:
         if os.path.isdir(path) and not os.path.islink(path):
@@ -316,9 +434,7 @@ def _remove_checkpoint(path: str) -> None:
 
 
 def clean_checkpoints(rundir: str) -> None:
-    """Remove stale checkpoint dbs and the marker (inputs changed)."""
-    for p in _checkpoint_paths(rundir):
-        _remove_checkpoint(p)
+    """Remove the marker, so that no checkpoint counts any more. They all stay on disk."""
     try:
         os.unlink(_marker_path(rundir))
     except OSError:
@@ -326,13 +442,18 @@ def clean_checkpoints(rundir: str) -> None:
 
 
 def record_end(rundir: str, log_name: str, cut_off: bool = False) -> None:
-    """Note in the marker how the attempt ended, and whether it confirmed a checkpoint after it wrote the marker. An
+    """Note in the marker how the attempt ended and what it wrote, so that nothing written later counts as its own. An
     attempt without this note was killed."""
     try:
         marker = _load_marker(rundir)[1]
-        if marker is not None:
-            wrote = confirmed_checkpoints(rundir, log_name, since=os.path.getmtime(_marker_path(rundir)))
-            write_marker(rundir, dict(marker, progress=bool(wrote), cut_off=cut_off))
+        if marker is None or "own" not in marker:
+            return
+        # an NFS client reads a directory anew after its own change
+        write_marker(rundir, marker)
+        own = _own_checkpoints(rundir, log_name, marker)
+        progress = any(state != marker["own"].get(step) for step, state in own.items())
+        burned = [step for step in marker["burned"] if step not in own]
+        write_marker(rundir, dict(marker, own=own, burned=burned, progress=progress, cut_off=cut_off))
     except Exception:
         pass
 
@@ -346,34 +467,24 @@ def _spent_step(marker: Dict[str, Any]) -> Optional[str]:
     return marker.get("resumed_from")
 
 
-def _drop_foreign_checkpoints(rundir: str, resumed_from: Optional[str],
-                              start_step: Optional[str], start_inclusive: bool,
-                              log_name: str, step_names: Sequence[str] = ()) -> None:
-    """Delete the checkpoints other inputs left, except the one this attempt
-    starts from and those of earlier steps."""
-    keep: Set[str] = set()
-    if resumed_from is not None:
-        keep.add(resumed_from)
-    elif start_step is not None:
-        logs = _log_announcements(rundir, log_name)
-        starts = [start_step]
-        if not start_inclusive:
-            # the run reads the checkpoint of the step after start_step
-            after = [names[names.index(start_step) + 1] for names in logs
-                     if start_step in names[:-1]]
-            static = list(step_names)
-            if not after and start_step in static[:-1]:
-                after = [static[static.index(start_step) + 1]]
-            starts += after
-        for s in starts:
-            keep.add(s)
-            # one log is one attempt, so its order is true step order
-            for names in logs:
-                if s in names:
-                    keep.update(names[: names.index(s)])
-    for p in _checkpoint_paths(rundir):
-        if os.path.basename(p)[len("pre_"):] not in keep:
-            _remove_checkpoint(p)
+def note_fetched(rundir: str, rec: Dict[str, Any]) -> None:
+    """Note in the marker that pre_<step> now comes from the database, and with which stage key it was made."""
+    marker = _load_marker(rundir)[1] or {}
+    step, state = rec["step"], _ck_state(rundir, rec["step"])
+    marker["fetched"] = {**marker.get("fetched", {}), step: [rec.get("stage_key"), state]}
+    marker["found"] = {**marker.get("found", {}), step: state}
+    write_marker(rundir, marker)
+
+
+def _start_databases(rundir: str, start_step: Optional[str], start_inclusive: bool, log_name: str,
+                     step_names: Sequence[str]) -> Set[str]:
+    """The steps whose checkpoint a run may read that starts at start_step, or at the step after it."""
+    if start_step is None:
+        return set()
+    if start_inclusive:
+        return {start_step}
+    order = [*_log_announcements(rundir, log_name), list(step_names)]
+    return {names[names.index(start_step) + 1] for names in order if start_step in names[:-1]}
 
 
 def _stage_key(driver: Any, stage_tag: str) -> Optional[str]:
@@ -429,6 +540,12 @@ def _log_warning(driver: Any, msg: str) -> None:
         pass
 
 
+def _seconds_saved(rundir: str, first_step: str, resume_step: str) -> Optional[float]:
+    """The time between the writes of two checkpoints, or None when one of them cannot be read."""
+    first, last = _ck_state(rundir, first_step), _ck_state(rundir, resume_step)
+    return float(max(0, last[0] - first[0])) if first and last else None
+
+
 def _cpu_saved(rundir: str, first_step: str, resume_step: str):
     """CPU seconds the skipped steps burned, from the checkpoint CPU stamps.
 
@@ -470,14 +587,8 @@ def push_checkpoint_db(driver: Any, stage_tag: str, rundir: str,
         state, marker = _load_marker(rundir)
         if state == "unreadable":
             return None
-        confirmed = confirmed_checkpoints(rundir, log_name)
-        # a checkpoint past the resume ceiling can never seed a resume;
-        # clamp by announced (step) order, not mtime position
-        ceiling = _RESUME_CEILING.get(log_name)
-        announced = announced_order(rundir, log_name)
-        if ceiling and ceiling in announced:
-            allowed = set(announced[: announced.index(ceiling) + 1])
-            confirmed = [c for c in confirmed if c in allowed]
+        # a checkpoint past the resume ceiling can never seed a resume
+        confirmed = up_to_ceiling(rundir, log_name, marker, list(_own_checkpoints(rundir, log_name, marker)))
         if not confirmed:
             return None
         step = confirmed[-1]
@@ -487,12 +598,7 @@ def push_checkpoint_db(driver: Any, stage_tag: str, rundir: str,
         # same floor measurement the local resume uses (checkpoint mtime span),
         # carried with the row so a cross-machine resume credits the skipped
         # steps' measured time in the ledger too
-        saved = None
-        try:
-            t0 = os.path.getmtime(os.path.join(rundir, "pre_" + confirmed[0]))
-            saved = max(0.0, os.path.getmtime(path) - t0)
-        except OSError:
-            pass
+        saved = _seconds_saved(rundir, confirmed[0], step)
         from hammer.vlsi import pd_store
         from pathlib import Path
         try:
@@ -521,7 +627,7 @@ def push_checkpoint_db(driver: Any, stage_tag: str, rundir: str,
 
 def clear_checkpoint_db(driver: Any, stage_tag: str,
                         rundir: Optional[str] = None) -> int:
-    """Drop this stage's database checkpoints once it commits successfully.
+    """Drop this stage's database checkpoints once it commits successfully, or when --force starts it anew.
 
     Clears the stage key in this rundir's marker (the current one when there
     is no marker), plus every key in the rundir's attempt lineage (the
@@ -533,18 +639,16 @@ def clear_checkpoint_db(driver: Any, stage_tag: str,
     try:
         if not _db_enabled(driver):
             return 0
-        marker = (read_marker(rundir) if rundir else None) or {}
+        marker = read_marker(rundir) if rundir else None
         # After a block of a hierarchical design, the driver's settings are its parent's again.
-        key = marker.get("stage_key") or _stage_key(driver, stage_tag)
-        if key is None:
-            return 0
-        keys = [key] + [k for k in marker.get("key_history", []) if k != key]
+        keys = [marker.get("stage_key"), *marker.get("key_history", [])] if marker else [_stage_key(driver, stage_tag)]
+        keys = list(dict.fromkeys(k for k in keys if k))
         from hammer.vlsi import pd_store
         n = 0
         for k in keys:
             n += pd_store.delete_checkpoints(stage_key=k)
         if n:
-            _log_info(driver, f"Cleared {n} database checkpoint(s) for the completed stage.")
+            _log_info(driver, f"Cleared {n} database checkpoint(s) of this stage.")
         return n
     except Exception:
         if os.environ.get("HAMMER_CHECKPOINT_DEBUG"):
@@ -579,6 +683,7 @@ def _materialize_db_checkpoint(rec: Dict[str, Any], rundir: str) -> Optional[str
         return "its row does not name the build directory it was pushed from"
     dest = pd_store.materialize_checkpoint(rec, Path(rundir))
     if not moves:
+        note_fetched(rundir, rec)
         return None
     if os.path.islink(dest) or not os.path.isdir(dest):
         _remove_checkpoint(str(dest))
@@ -587,6 +692,7 @@ def _materialize_db_checkpoint(rec: Dict[str, Any], rundir: str) -> Optional[str
     if problems:
         _remove_checkpoint(str(dest))
         return f"could not point {'; '.join(problems[:5])} at {os.path.dirname(os.path.abspath(rundir))}"
+    note_fetched(rundir, rec)
     return None
 
 
@@ -676,23 +782,21 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
     try:
         if not is_enabled(driver):
             return None
-        confirmed = confirmed_checkpoints(rundir, log_name)
+        state, marker = _load_marker(rundir)
+        confirmed = list(_own_checkpoints(rundir, log_name, marker))
         if not confirmed:
             return _db_fallback_plan(driver, stage_tag, rundir)
-        # a key or marker we cannot read proves nothing either way, and the
-        # failure may be transient: run from scratch but keep the checkpoints
+        # a key or marker we cannot read proves nothing either way
         key = _stage_key(driver, stage_tag)
         if key is None:
             return None
-        state, marker = _load_marker(rundir)
         if state == "unreadable":
             return None
         if marker is None or marker.get("stage_key") != key:
             # checkpoints came from different inputs (or we can't prove
-            # otherwise): they are worthless and could mislead a later run.
-            # The database may still hold one pushed for the CURRENT inputs
-            # (e.g. by another machine), so check it before going scratch.
-            clean_checkpoints(rundir)
+            # otherwise). The database may still hold one pushed for the
+            # CURRENT inputs (e.g. by another machine), so check it before
+            # going scratch.
             return _db_fallback_plan(driver, stage_tag, rundir)
         # A present output json only means "completed" if it is newer than the
         # newest confirmed checkpoint. An older one is a leftover from an
@@ -701,21 +805,12 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
         out_path = os.path.join(rundir, output_filename)
         if os.path.exists(out_path):
             try:
-                newest_ck = max(os.path.getmtime(os.path.join(rundir, "pre_" + c))
-                                for c in confirmed)
+                newest_ck = max(_ck_mtime(rundir, c) for c in confirmed)
                 if os.path.getmtime(out_path) > newest_ck:
                     return None  # genuinely completed; dep-check/cache own this
             except OSError:
                 return None
-        candidates = confirmed
-        # The ceiling is positional in ANNOUNCED (step) order, which survives
-        # mixed-generation rundirs, where an old run's late-step checkpoint
-        # has an earlier mtime than a fresh attempt's early-step one.
-        ceiling = _RESUME_CEILING.get(log_name)
-        announced = announced_order(rundir, log_name)
-        if ceiling and ceiling in announced:
-            allowed = set(announced[: announced.index(ceiling) + 1])
-            candidates = [c for c in candidates if c in allowed]
+        candidates = up_to_ceiling(rundir, log_name, marker, confirmed)
         last = _spent_step(marker)
         if last is not None and (not candidates or candidates[-1] == last or not marker.get("progress", True)):
             _log_start_over(driver, last)
@@ -727,22 +822,14 @@ def plan_resume(driver: Any, stage_tag: str, rundir: str, output_filename: str,
                         pd_store.delete_checkpoints(stage_key=key, step=s)
                 except Exception:
                     pass
-            clean_checkpoints(rundir)
             return None
         if not candidates:
-            clean_checkpoints(rundir)
             return _db_fallback_plan(driver, stage_tag, rundir)
         step = candidates[-1]
         # measured time of the completed steps, from checkpoint mtimes: the
         # span from the first confirmed boundary to the resume point. This is
         # a floor (the first step's own time isn't bracketed by checkpoints).
-        saved: Optional[float] = None
-        try:
-            t0 = os.path.getmtime(os.path.join(rundir, "pre_" + confirmed[0]))
-            t1 = os.path.getmtime(os.path.join(rundir, "pre_" + step))
-            saved = max(0.0, t1 - t0)
-        except OSError:
-            pass
+        saved = _seconds_saved(rundir, confirmed[0], step)
         return {"step": step, "saved_seconds": saved,
                 "saved_cpu_seconds": _cpu_saved(rundir, confirmed[0], step),
                 "key": key}
@@ -756,33 +843,53 @@ def record_attempt(driver: Any, stage_tag: str, rundir: str,
                    step_names: Sequence[str] = ()) -> None:
     """Stamp the marker for the attempt that is about to run.
 
-    A new stage key drops the old inputs' checkpoints past where this attempt
-    starts.
+    ``own`` lists the checkpoints up to the start step that attempts with this
+    stage key wrote here: the later ones belong to a run that this one replaces.
+    ``burned`` lists all others, for a version of SledgeHammer that starts from
+    any checkpoint which is not in that list.
+    ``logs``, ``found`` and ``latest`` describe what the rundir holds now, so
+    that what the attempt writes can be told from it, and ``inode`` tells the
+    rundir from a copy. The stage key is null when it cannot be computed, or
+    when the user chose a start step whose checkpoint is of other inputs: what
+    such an attempt writes never counts.
     """
     try:
         key = _stage_key(driver, stage_tag)
-        if key is None:
-            return
-        state, old = _load_marker(rundir)
-        if state == "unreadable":
-            return
-        if old is None or old.get("stage_key") != key:
-            _drop_foreign_checkpoints(rundir, resumed_from, start_step,
-                                      start_inclusive, log_name, step_names)
+        old = _load_marker(rundir)[1] or {}
+        # it must not outlive a failed write, and an NFS client reads a directory anew after its own change
+        clean_checkpoints(rundir)
+        own = _own_checkpoints(rundir, log_name, old) if old.get("stage_key") == key else {}
+        fetched = {step: noted for step, noted in old.get("fetched", {}).items()
+                   if noted == [key, _ck_state(rundir, step)]}
         # lineage of config keys this rundir has attempted: lets a later
         # success clear the database rows its own earlier (differently
         # configured) attempts pushed, without touching anyone else's
-        history = list(old.get("key_history", [])) if old else []
-        if old and old.get("stage_key") and old["stage_key"] != key \
-                and old["stage_key"] not in history:
-            history.append(old["stage_key"])
+        history = [*old.get("key_history", []), old.get("stage_key")]
+        if resumed_from is None:
+            starts = _start_databases(rundir, start_step, start_inclusive, log_name, step_names)
+            if any(s not in own and s not in fetched and _checkpoint_present(rundir, s) for s in starts):
+                history.append(key)
+                key, own = None, {}
+            while own and list(own)[-1] not in starts:
+                own.popitem()
+        history = [k for k in dict.fromkeys(history) if k not in (None, key)][-10:]
+        write_marker(rundir, {"stage_key": None, "key_history": history})
+        steps = [name[len("pre_"):] for name in os.listdir(rundir) if re.fullmatch(r"pre_[A-Za-z0-9_]+", name)]
         write_marker(rundir, {
             "stage_key": key,
             "ts": time.time(),
             "resumed_from": resumed_from,
+            "start": resumed_from or start_step,
             "second_try": bool(old and resumed_from and old.get("stage_key") == key
                                and old.get("resumed_from") == resumed_from),
-            "key_history": history[-10:],
+            "key_history": history,
+            "own": own,
+            "burned": [step for step in steps if step not in own],
+            "fetched": fetched,
+            "logs": {name: _log_head(os.path.join(rundir, name)) for name in _tool_logs(rundir, log_name)},
+            "found": {step: _ck_state(rundir, step) for step in steps},
+            "latest": _latest(rundir),
+            "inode": os.stat(rundir).st_ino,
         })
     except Exception:
         pass

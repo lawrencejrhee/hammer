@@ -7,7 +7,7 @@ import pytest
 
 from hammer.config import HammerJSONEncoder
 from hammer.vlsi import CLIDriver, rtl_check, substep_resume
-from hammer.vlsi.substep_resume import MARKER_NAME, record_attempt
+from hammer.vlsi.substep_resume import MARKER_NAME, own_checkpoints, record_attempt
 
 
 def _attempt(rundir, steps, t):
@@ -32,58 +32,62 @@ def rundir(tmp_path, monkeypatch):
 
 
 def _record(rundir, resumed_from=None, **kw):
+    """Record an attempt and return the key under which its checkpoints count. The earlier ones stay, uncounted."""
+    before = _present(rundir)
     record_attempt(None, "synthesis", str(rundir), resumed_from, log_name="genus.log", **kw)
+    assert _present(rundir) == before
+    assert own_checkpoints(str(rundir)) == []
+    return json.loads((rundir / MARKER_NAME).read_text())["stage_key"]
 
 
 class TestRecordAttemptUnderANewKey:
-    def test_from_step_keeps_the_start_and_earlier_steps(self, rundir) -> None:
-        _record(rundir, start_step="c")
-        assert _present(rundir) == ["a", "b", "c"]
+    """An attempt that reads a checkpoint of other inputs counts under no key."""
 
-    def test_after_step_keeps_the_step_it_starts_from(self, rundir) -> None:
-        _record(rundir, start_step="b", start_inclusive=False)
-        assert _present(rundir) == ["a", "b", "c"]
+    def test_from_step_reads_that_step(self, rundir) -> None:
+        assert _record(rundir, start_step="c") is None
 
-    def test_step_order_comes_from_a_single_attempt(self, rundir) -> None:
-        (rundir / "genus.log1").write_text("".join(
-            f"Finished exporting design database to file 'pre_{s}'\n" for s in ["d", "e"]))
-        os.utime(rundir / "genus.log1", (500, 500))
-        _record(rundir, start_step="c")
-        assert _present(rundir) == ["a", "b", "c"]
+    def test_after_step_reads_the_next_step(self, rundir) -> None:
+        (rundir / "pre_b").unlink()
+        assert _record(rundir, start_step="b", start_inclusive=False) is None
 
-    def test_after_the_unannounced_first_step_keeps_what_the_run_reads(self, rundir) -> None:
-        _record(rundir, start_step="init", start_inclusive=False,
-                step_names=["init", "a", "b", "c", "d", "e"])
-        assert _present(rundir) == ["a"]
+    def test_after_the_unannounced_first_step_reads_the_next_static_step(self, rundir) -> None:
+        (rundir / "genus.log").unlink()
+        assert _record(rundir, start_step="init", start_inclusive=False,
+                       step_names=["init", "a", "b", "c", "d", "e"]) is None
 
-    def test_after_step_takes_the_next_step_from_the_logs_over_the_static_list(self, rundir) -> None:
-        _record(rundir, start_step="b", start_inclusive=False,
-                step_names=["a", "b", "d", "e"])
-        assert _present(rundir) == ["a", "b", "c"]
+    def test_after_step_takes_the_next_step_from_the_logs_too(self, rundir) -> None:
+        (rundir / "pre_d").unlink()
+        assert _record(rundir, start_step="b", start_inclusive=False, step_names=["a", "b", "d", "e"]) is None
 
-    def test_after_step_keeps_a_hook_inserted_step_it_reads(self, rundir) -> None:
-        _record(rundir, start_step="init", start_inclusive=False,
-                step_names=["init", "b", "c", "d", "e"])
-        assert _present(rundir) == ["a", "b"]
-
-    def test_unannounced_from_step_keeps_only_itself(self, rundir) -> None:
+    def test_unannounced_from_step_reads_that_step(self, rundir) -> None:
         (rundir / "pre_x").write_text("fetched by id")
-        _record(rundir, start_step="x")
-        assert _present(rundir) == ["x"]
+        assert _record(rundir, start_step="x") is None
 
-    def test_automatic_resume_keeps_only_its_checkpoint(self, rundir) -> None:
-        _record(rundir, resumed_from="c")
-        assert _present(rundir) == ["c"]
+    def test_a_start_step_without_a_checkpoint_reads_none(self, rundir) -> None:
+        assert _record(rundir, start_step="x") == "K2"
+        assert _record(rundir, start_step="e", start_inclusive=False) == "K2"
 
-    def test_run_from_the_first_step_keeps_nothing(self, rundir) -> None:
-        _record(rundir)
-        assert _present(rundir) == []
-        assert json.loads((rundir / MARKER_NAME).read_text())["stage_key"] == "K2"
+    def test_automatic_resume_reads_only_checkpoints_of_the_new_key(self, rundir) -> None:
+        assert _record(rundir, resumed_from="c") == "K2"
 
-    def test_unchanged_key_keeps_everything(self, rundir, monkeypatch) -> None:
+    def test_run_from_the_first_step_reads_none(self, rundir) -> None:
+        assert _record(rundir) == "K2"
+
+    @pytest.mark.parametrize("inclusive, counted", [(True, ["a", "b", "c"]), (False, ["a", "b", "c", "d"])],
+                             ids=["from", "after"])
+    def test_unchanged_key_counts_what_precedes_the_run(self, rundir, monkeypatch, inclusive, counted) -> None:
         monkeypatch.setattr(substep_resume, "_stage_key", lambda driver, tag: "K1")
-        _record(rundir, start_step="c")
+        record_attempt(None, "synthesis", str(rundir), None, start_step="c", start_inclusive=inclusive)
         assert _present(rundir) == ["a", "b", "c", "d", "e"]
+        assert own_checkpoints(str(rundir)) == counted
+
+
+@pytest.mark.parametrize("ts, resumed_from, counted", [(1000.4, None, "abcde"), (1002, "c", "abcde"), (1002, None, "")],
+                         ids=["from the first step", "resumed", "from a step that the user chose"])
+def test_a_marker_without_a_list_of_databases_does_not_vouch_for_a_chosen_start(rundir, ts, resumed_from,
+                                                                                counted) -> None:
+    (rundir / MARKER_NAME).write_text(json.dumps({"stage_key": "K1", "ts": ts, "resumed_from": resumed_from}))
+    assert own_checkpoints(str(rundir)) == list(counted)
 
 
 def _fixed_digest(paths, include_dirs=(), defines=(), top_module=None):
@@ -134,23 +138,23 @@ class TestSynStartStep:
         _attempt(rundir, ["step2", "step3", "step4"], time.time() - 1000)
         return rundir
 
-    def test_from_step_after_a_config_change_drops_later_checkpoints(self, tmp_path, cli) -> None:
+    def test_from_step_after_a_config_change_keeps_every_checkpoint(self, tmp_path, cli) -> None:
         rundir = self._synced(tmp_path)
         _config(tmp_path, **{"synthesis.mocksynth.step4": "changed"})
         assert _run(tmp_path, "syn", "--from_step", "step3") == 0
-        assert _present(rundir) == ["step2", "step3"]
+        assert _present(rundir) == ["step2", "step3", "step4"]
 
-    def test_after_step_after_a_config_change_drops_later_checkpoints(self, tmp_path, cli) -> None:
+    def test_after_step_after_a_config_change_keeps_every_checkpoint(self, tmp_path, cli) -> None:
         rundir = self._synced(tmp_path)
         _config(tmp_path, **{"synthesis.mocksynth.step4": "changed"})
         assert _run(tmp_path, "syn", "--after_step", "step2") == 0
-        assert _present(rundir) == ["step2", "step3"]
+        assert _present(rundir) == ["step2", "step3", "step4"]
 
-    def test_after_the_first_step_after_a_config_change_drops_later_checkpoints(self, tmp_path, cli) -> None:
+    def test_after_the_first_step_after_a_config_change_keeps_every_checkpoint(self, tmp_path, cli) -> None:
         rundir = self._synced(tmp_path)
         _config(tmp_path, **{"synthesis.mocksynth.step4": "changed"})
         assert _run(tmp_path, "syn", "--after_step", "step1") == 0
-        assert _present(rundir) == ["step2"]
+        assert _present(rundir) == ["step2", "step3", "step4"]
 
     def test_from_step_with_unchanged_inputs_keeps_every_checkpoint(self, tmp_path, cli) -> None:
         rundir = self._synced(tmp_path)

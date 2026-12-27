@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from hammer.config import HammerJSONEncoder
+from hammer.synthesis.mocksynth import MockSynth
 from hammer.vlsi import CLIDriver, rtl_check
 from hammer.vlsi.substep_resume import MARKER_NAME
 
@@ -50,7 +51,7 @@ def _syn(tmp_path: Path) -> int:
     return cm.value.code
 
 
-def _crashed_attempt(tmp_path: Path) -> Path:
+def _crashed_attempt(tmp_path: Path, monkeypatch) -> Path:
     """A syn that completed once, then a later attempt under the same key that
     confirmed pre_step2 and pre_step3 before it died."""
     _config(tmp_path)
@@ -58,16 +59,23 @@ def _crashed_attempt(tmp_path: Path) -> Path:
     rundir = tmp_path / "obj" / "syn-rundir"
     t = time.time() - 1000
     os.utime(rundir / "syn-output.json", (t, t))
-    for i, step in enumerate(["step2", "step3"]):
-        (rundir / f"pre_{step}").write_text("db")
-        os.utime(rundir / f"pre_{step}", (t + 10 + i, t + 10 + i))
-    (rundir / "genus.log").write_text("".join(
-        f"Finished exporting design database to file 'pre_{s}'\n" for s in ["step2", "step3"]))
-    os.utime(rundir / "genus.log", (t + 20, t + 20))
     master = tmp_path / "obj" / "master_database.json"
     db = json.loads(master.read_text())
     db["syn.needsToRerun"] = True
     master.write_text(json.dumps(db))
+
+    def dies(self) -> bool:
+        for i, step in enumerate(["step2", "step3"]):
+            (rundir / f"pre_{step}").write_text("db")
+            os.utime(rundir / f"pre_{step}", (t + 10 + i, t + 10 + i))
+        (rundir / "genus.log").write_text("".join(
+            f"Finished exporting design database to file 'pre_{s}'\n" for s in ["step2", "step3"]))
+        os.utime(rundir / "genus.log", (t + 20, t + 20))
+        return False
+
+    with monkeypatch.context() as m:
+        m.setattr(MockSynth, "step3", dies)
+        assert _syn(tmp_path) == 1
     return rundir
 
 
@@ -75,8 +83,8 @@ def _marker(rundir: Path) -> dict:
     return json.loads((rundir / MARKER_NAME).read_text())
 
 
-def test_unchanged_key_resumes_from_the_newest_checkpoint(tmp_path) -> None:
-    rundir = _crashed_attempt(tmp_path)
+def test_unchanged_key_resumes_from_the_newest_checkpoint(tmp_path, monkeypatch) -> None:
+    rundir = _crashed_attempt(tmp_path, monkeypatch)
     key = _marker(rundir)["stage_key"]
     assert _syn(tmp_path) == 0
     assert _marker(rundir)["resumed_from"] == "step3"
@@ -84,11 +92,11 @@ def test_unchanged_key_resumes_from_the_newest_checkpoint(tmp_path) -> None:
     assert sorted(p.name for p in rundir.glob("pre_*")) == ["pre_step2", "pre_step3"]
 
 
-def test_changed_stage_key_cleans_and_restarts(tmp_path) -> None:
-    rundir = _crashed_attempt(tmp_path)
+def test_changed_stage_key_restarts(tmp_path, monkeypatch) -> None:
+    rundir = _crashed_attempt(tmp_path, monkeypatch)
     key = _marker(rundir)["stage_key"]
     _config(tmp_path, **{"synthesis.mocksynth.step1": "edited"})
     assert _syn(tmp_path) == 0
     assert _marker(rundir)["resumed_from"] is None
     assert _marker(rundir)["stage_key"] != key
-    assert list(rundir.glob("pre_*")) == []
+    assert sorted(p.name for p in rundir.glob("pre_*")) == ["pre_step2", "pre_step3"]

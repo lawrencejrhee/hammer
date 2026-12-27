@@ -232,6 +232,27 @@ def test_steps_past_the_last_resume_point_are_no_later_checkpoint(runs) -> None:
     assert runs.attempt() == "syn_map"
 
 
+def test_a_run_never_starts_past_the_last_resume_point_when_the_logs_are_gone(runs) -> None:
+    assert runs.attempt("syn_map", "write_regs", "write_outputs") is None
+    for log in runs.rundir.glob("genus.log*"):
+        log.unlink()
+    assert runs.attempt() == "write_regs"
+
+
+def test_a_run_never_starts_at_a_step_that_was_moved_past_the_last_resume_point(runs) -> None:
+    runs.key = "K before"
+    assert runs.attempt("syn_map", "extra", "write_regs") is None
+    runs.key = "K"
+    assert runs.attempt("syn_map", "write_regs", "extra") is None
+    assert runs.attempt() == "write_regs"
+
+
+@pytest.mark.parametrize("cut_off", ["killed", "interrupted", "cancelled"])
+def test_a_run_from_the_fetched_last_resume_point_is_repeated_from_there(runs, monkeypatch, cut_off) -> None:
+    FakeDb(monkeypatch, ("K", "write_regs"))
+    assert [runs.attempt("write_outputs", end=cut_off) for _ in range(3)] == ["write_regs", "write_regs", None]
+
+
 def test_the_failed_checkpoints_are_dropped_from_the_database(runs, monkeypatch) -> None:
     assert runs.attempt("a", "b") is None
     db = FakeDb(monkeypatch, ("K", "of a partner"), ("K", "a"), ("K", "b"), ("other", "b"))

@@ -1,6 +1,8 @@
 import json
 import os
 
+import pytest
+
 from hammer.vlsi import substep_resume
 from hammer.vlsi.substep_resume import MARKER_NAME, clean_checkpoints, confirmed_checkpoints, plan_resume
 
@@ -52,23 +54,46 @@ class TestGenus:
         plan = plan_resume(None, "synthesis", str(tmp_path), "syn-output.json", "genus.log")
         assert plan is not None and plan["step"] == "a"
 
+    def test_checkpoints_that_were_written_again_come_after_later_steps_of_an_old_run(self, tmp_path,
+                                                                                      monkeypatch) -> None:
+        monkeypatch.setattr(substep_resume, "_stage_key", lambda driver, tag: "K")
+        monkeypatch.delenv("HAMMER_SUBSTEP_RESUME", raising=False)
+        monkeypatch.setenv("HAMMER_DB_CHECKPOINTS", "0")
+        _write(tmp_path / "pre_write_regs", 1002)
+        _genus_log(tmp_path, "genus.log", ["a", "b", "write_regs"], 1003)
+        _write(tmp_path / MARKER_NAME, 1500, json.dumps({"stage_key": "K"}))
+        _write(tmp_path / "pre_a", 2000)
+        _write(tmp_path / "pre_b", 2001)
+        _genus_log(tmp_path, "genus.log1", ["a", "b"], 2002)
+        assert confirmed_checkpoints(str(tmp_path), "genus.log") == ["write_regs", "a", "b"]
+        plan = plan_resume(None, "synthesis", str(tmp_path), "syn-output.json", "genus.log")
+        assert plan is not None and plan["step"] == "b"
+
 
 class TestInnovus:
-    def _rundir(self, tmp_path, latest_t):
-        for step in ["a", "b"]:
+    def _rundir(self, tmp_path, latest_t, latest="pre_b"):
+        for step, t in [("a", 900), ("b", 1005)]:
             ck = tmp_path / f"pre_{step}"
             ck.mkdir()
-            (ck / "db").write_text(step)
-        os.utime(tmp_path / "pre_a", (900, 900))
-        os.utime(tmp_path / "pre_b", (1005, 1005))
+            _write(ck / "db", t)
         _write(tmp_path / "innovus.log", 1000, "".join(
             f"Writing Binary DB to pre_{s}/ in single-threaded mode...\n" for s in ["a", "b"]))
-        os.symlink("pre_b", tmp_path / "latest")
+        os.symlink(latest, tmp_path / "latest")
         os.utime(tmp_path / "latest", (latest_t, latest_t), follow_symlinks=False)
         return str(tmp_path)
 
     def test_latest_link_vouches_for_the_last_write(self, tmp_path) -> None:
         assert confirmed_checkpoints(self._rundir(tmp_path, 1006), "innovus.log") == ["a", "b"]
 
+    @pytest.mark.parametrize("latest, trusted", [("post_b", ["a", "b"]), ("post_a", ["a"])])
+    def test_link_to_the_last_database_of_a_run_vouches_for_the_step_in_its_name(self, tmp_path, latest,
+                                                                                 trusted) -> None:
+        assert confirmed_checkpoints(self._rundir(tmp_path, 1006, latest), "innovus.log") == trusted
+
     def test_last_write_newer_than_log_and_link_is_not_trusted(self, tmp_path) -> None:
         assert confirmed_checkpoints(self._rundir(tmp_path, 999), "innovus.log") == ["a"]
+
+    def test_folder_with_one_file_newer_than_log_and_link_is_not_trusted(self, tmp_path) -> None:
+        rundir = self._rundir(tmp_path, 1006)
+        _write(tmp_path / "pre_b" / "db2", 1007)
+        assert confirmed_checkpoints(rundir, "innovus.log") == ["a"]

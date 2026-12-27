@@ -60,13 +60,16 @@ def test_unreadable_marker_keeps_checkpoints(tmp_path, key) -> None:
     assert (tmp_path / MARKER_NAME).is_dir()
 
 
-def test_unknown_key_records_nothing(tmp_path, key) -> None:
+def test_unknown_key_records_an_attempt_that_never_counts(tmp_path, key) -> None:
     _crashed_attempt(tmp_path)
     (tmp_path / MARKER_NAME).write_text(json.dumps({"stage_key": "old"}))
     key["key"] = None
     record_attempt(None, "synthesis", str(tmp_path), None)
     assert _present(tmp_path) == ["pre_a", "pre_b"]
-    assert json.loads((tmp_path / MARKER_NAME).read_text()) == {"stage_key": "old"}
+    marker = json.loads((tmp_path / MARKER_NAME).read_text())
+    assert (marker["stage_key"], marker["key_history"]) == (None, ["old"])
+    key["key"] = "old"
+    assert _plan(tmp_path) is None
 
 
 def test_known_key_with_a_matching_marker_still_resumes(tmp_path, key) -> None:
