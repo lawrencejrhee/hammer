@@ -307,8 +307,6 @@ class SKY130Tech(HammerTechnology):
                 "FILL16",
                 "FILL32",
                 "FILL64",
-                # FILL_DECAP8/16 are deliberately not physical-only: they contain devices,
-                # so dropping them from the LVS netlist would break LVS (same as the hd decaps)
                 "ANTENNA"
             ]
             
@@ -327,6 +325,7 @@ class SKY130Tech(HammerTechnology):
                 # cadnece sky130 std cells contain taps by default (not a tapless design unlike the sky130A cells)
                 
                 # TODO(jimfang) below newly added
+                # FILL_DECAP8/16 are left out: they break nwell.1 and psd.2 beside each other and have no netlist.
                 SpecialCell(
                     cell_type=CellType("stdfiller"),
                     name=[
@@ -337,14 +336,6 @@ class SKY130Tech(HammerTechnology):
                         "FILL16",
                         "FILL32",
                         "FILL64",
-                    ],
-                ),
-                
-                SpecialCell(
-                    cell_type=CellType("decap"),
-                    name=[
-                        "FILL_DECAP8",
-                        "FILL_DECAP16",
                     ],
                 ),
                 
