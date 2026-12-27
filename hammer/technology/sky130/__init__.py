@@ -8,7 +8,6 @@ import importlib.resources
 import json
 import os
 import re
-import shutil
 import threading
 from pathlib import Path
 from typing import List
@@ -752,9 +751,6 @@ class SKY130Tech(HammerTechnology):
         if lvs_tool == "hammer.lvs.calibre":
             pmos = "phighvt"
             nmos = "nshort"
-        elif lvs_tool == "hammer.lvs.pegasus":
-            pmos = "pfet_01v8_hvt"
-            nmos = "nfet_01v8"
         elif lvs_tool == "hammer.lvs.netgen":
             # The stock .spice already carries netgen's device names, including the
             # sky130_fd_pr__special_* devices that a substring rename would mangle, and
@@ -764,8 +760,8 @@ class SKY130Tech(HammerTechnology):
                 dest_path.unlink()
             return
         else:
-            _copy_cache_file(source_path, dest_path)
-            return
+            pmos = "pfet_01v8_hvt"
+            nmos = "nfet_01v8"
 
         self.logger.info(
             "Modifying CDL netlist: {} -> {}".format(source_path, dest_path)
@@ -819,7 +815,24 @@ class SKY130Tech(HammerTechnology):
                     "`endif // SKY130_FD_SC_HD__LPFLOW_BLEEDER_FUNCTIONAL_V",
                 )
                 out.append(line)
-        _write_cache_file(dest_path, "".join(out))
+        text = "".join(out)
+        # the bleeder cell has no VPWR without power pins, so its specify block there names an unknown net
+        text = re.sub(
+            r"`ifndef SKY130_FD_SC_HD__LPFLOW_BLEEDER_1_TIMING_V\b.*?`endif",
+            lambda section: re.sub(
+                r"^[ \t]*specify\b.*?\(SHORT => VPWR\).*?\bendspecify\b[^\n]*\n", "", section.group(), flags=re.M | re.S
+            ),
+            text,
+            flags=re.S,
+        )
+        # every mention of a cell's delayed sleep net gets the name that the cell declares
+        text = re.sub(
+            r"wire\s+(SLEEP_?B_delayed)\s*;.*?\bendmodule\b",
+            lambda cell: re.sub(r"\bSLEEP_?B_delayed\b", cell.group(1), cell.group()),
+            text,
+            flags=re.S,
+        )
+        _write_cache_file(dest_path, text)
 
         # primitives.v
         source_path = (
@@ -988,6 +1001,22 @@ class SKY130Tech(HammerTechnology):
 
         with open(source_path, "r") as sf:
             sl = sf.readlines()
+
+        # Close each MACRO with its own name: some PDK builds use another macro's, which LEF readers may refuse.
+        macro, in_pin = None, False
+        for idx, line in enumerate(sl):
+            words = line.split()
+            if len(words) != 2:
+                continue
+            if words[0] == "MACRO":
+                macro = words[1]
+            elif words[0] == "PIN":
+                in_pin = True
+            elif words[0] == "END" and in_pin:
+                in_pin = False
+            elif words[0] == "END" and macro is not None:
+                sl[idx] = line.replace(words[1], macro)
+                macro = None
 
         source_core_count = "".join(sl).count("CLASS CORE ;")
         self.logger.info(
@@ -2163,15 +2192,6 @@ def _write_cache_file(dest, text: str) -> None:
     tmp = _cache_tmp_path(dest)
     with open(tmp, "w") as f:
         f.write(text)
-    os.replace(tmp, dest)
-
-
-def _copy_cache_file(src, dest) -> None:
-    """Atomic counterpart of shutil.copy2 for the tech cache."""
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _cache_tmp_path(dest)
-    shutil.copy2(src, tmp)
     os.replace(tmp, dest)
 
 
