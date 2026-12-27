@@ -1021,7 +1021,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         is available; the version still has to be 25.1 or newer, since older
         Innovus has no Python API.
         """
-        if not self.get_setting("par.innovus.use_python", nullvalue=False):
+        try:
+            if not self.get_setting("par.innovus.use_python", nullvalue=False):
+                return False
+        except KeyError:  # A plugin derived from this one can ship defaults without this key.
             return False
         return self.version() >= self.version_number("251")
 

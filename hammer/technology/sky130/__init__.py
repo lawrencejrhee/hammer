@@ -58,6 +58,8 @@ class SKY130Tech(HammerTechnology):
     Override the HammerTechnology used in `hammer_tech.py`
     This class is loaded by function `load_from_json`, and will pass the `try` in `importlib`.
     """
+
+    override_with_cached_files = True
     
     def gen_config(self) -> None:
         """Generate the tech config, based on the library type selected"""

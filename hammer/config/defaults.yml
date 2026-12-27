@@ -150,6 +150,15 @@ vlsi.technology:
   # If no preference is specified, then the following preference order is followed:
   # NLDM -> ECSM -> CCS
 
+  manually_override_pdk_collateral: false
+  # Use the files of override_libraries instead of the technology's own files of the same name.
+  # type: bool
+
+  override_libraries: []
+  # Files that replace files of the technology, e.g. [{library: {lef_file: "/path/to/tech.lef"}}].
+  # To replace a file of another name, give both: {library: {lef_file: ["/path/to/new.lef", "tech.lef"]}}.
+  # type: Optional[List[Dict[str, Any]]]
+
 # General VLSI inputs.
 # These will vary per run of hammer-vlsi.
 vlsi.inputs:

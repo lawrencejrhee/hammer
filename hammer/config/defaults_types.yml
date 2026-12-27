@@ -109,6 +109,12 @@ vlsi.technology:
   # A preference for the timing lib.
   timing_lib_pref: str
 
+  # Use the files of override_libraries instead of the technology's own files of the same name.
+  manually_override_pdk_collateral: bool
+
+  # Files that replace files of the technology.
+  override_libraries: Optional[list[dict[str, Any]]]
+
 # General VLSI inputs.
 # These will vary per run of hammer-vlsi.
 vlsi.inputs:
