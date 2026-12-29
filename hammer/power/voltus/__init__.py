@@ -6,6 +6,7 @@ from typing import List, Dict, Optional, Callable, Tuple, cast
 
 import os
 import json
+import re
 
 from hammer.config import HammerJSONEncoder
 from hammer.utils import in_place_unique
@@ -631,38 +632,79 @@ class Voltus(HammerPowerTool, CadenceTool):
 
         return True
 
-    # Voltus would give the inverted outputs, which the RTL does not name, a default activity that Innovus saves.
-    INVERTED_OUTPUTS = r"""proc set_inverted_outputs {} {
-    propagate_activity
-    set values {}
-    foreach register [get_db insts -if {.base_cell.is_flop == true || .base_cell.is_latch == true}] {
-        set outputs [get_db $register .pins -if {.direction == out}]
-        if {[llength $outputs] != 2} { continue }
-        foreach {known other} [concat $outputs [lreverse $outputs]] {
-            if {[get_db $known .net.power_toggle_rate_source] ne "activity_file"} { continue }
-            set source [get_db $other .net.power_toggle_rate_source]
-            if {$source ni {sequential_activity propagation user_defined_activity}} { continue }
-            set inverted 0
-            set states {}
-            foreach pin [list $known $other] {
-                incr inverted [regsub -all {[!'N]} [get_db [lindex [get_db $pin .lib_pins] 0] .function] {} state]
-                lappend states [regsub -all {[^A-Za-z0-9]} $state {}]
-            }
-            if {[lindex $states 0] ne [lindex $states 1] || $inverted % 2 == 0} { continue }
-            set duty [expr {1 - [get_db $known .net.power_duty_cycle]}]
-            lappend values [get_db $other .name] $duty [get_db $known .net.power_toggle_rate]
+    # Voltus would give a register output that the RTL does not name a default activity, or the one that Innovus saves.
+    REGISTER_OUTPUTS = r"""proc named_behind_buffers {output} {
+    set reached [list $output 0]
+    for {set i 0} {$i < [llength $reached] && $i < 1000} {incr i 2} {
+        lassign [lrange $reached $i $i+1] pin inverted
+        if {[get_db $pin .net.power_toggle_rate_source] eq "activity_file"} { return [list $pin $inverted] }
+        foreach load [get_db $pin .net.loads -if {.obj_type == pin}] {
+            set inverter [get_db $load .inst.base_cell.is_inverter]
+            if {!$inverter && ![get_db $load .inst.base_cell.is_buffer]} { continue }
+            set next [get_db $load .inst.pins -if {.direction == out}]
+            lappend reached $next [expr {$inverter ? !$inverted : $inverted}]
         }
     }
-    foreach {pin duty rate} $values { set_switching_activity -pin $pin -duty $duty -transition_density $rate }
+}
+proc state_of {pin} {
+    set inversions [regsub -all {[!'N]} [get_db [lindex [get_db $pin .lib_pins] 0] .function] {} state]
+    return [list [regsub -all {[^A-Za-z0-9]} $state {}] [expr {$inversions % 2}]]
+}
+proc set_register_outputs {} {
+    set_switching_activity -reset
+    propagate_activity
+    set values {}
+    set guessed {}
+    set registers [get_db insts -if {.base_cell.is_flop == true || .base_cell.is_latch == true}]
+    foreach register $registers {
+        set signal [regsub {_reg(?!.*_reg)} [get_db $register .name] {}]
+        set outputs [get_db $register .pins -if {.direction == out}]
+        set known {}
+        set unknown {}
+        foreach output $outputs {
+            set source [get_db $output .net.power_toggle_rate_source]
+            if {$source in {sequential_activity propagation user_defined_activity}} {
+                lassign [named_behind_buffers $output] named inverted
+                if {$named eq ""} { lappend unknown $output; continue }
+            } elseif {$source eq "activity_file"} {
+                lassign [list $output 0] named inverted
+            } else { continue }
+            set duty [get_db $named .net.power_duty_cycle]
+            set rate [get_db $named .net.power_toggle_rate]
+            if {[get_db $named .net.name] eq $signal && [lindex [state_of $output] 1] != $inverted} {
+                set duty [expr {1 - $duty}]
+                lappend values $named $duty $rate
+            }
+            set known [list $output [expr {$inverted ? 1 - $duty : $duty}] $rate]
+            if {$named ne $output} { lappend values {*}$known }
+        }
+        if {![llength $unknown]} { continue }
+        if {[llength $known] && [llength $outputs] == 2} {
+            lassign [state_of [lindex $known 0]] state inverted
+            lassign [state_of [lindex $unknown 0]] other_state other_inverted
+            if {$state eq $other_state && $inverted != $other_inverted} {
+                lappend values [lindex $unknown 0] [expr {1 - [lindex $known 1]}] [lindex $known 2]
+                continue
+            }
+        }
+        lappend guessed [get_db $register .name]
+    }
+    foreach {pin duty rate} $values {
+        set_switching_activity -pin [get_db $pin .name] -duty $duty -transition_density $rate
+    }
+    if {[llength $guessed]} {
+        set first [join [lrange $guessed 0 4] {, }]
+        puts "Not in the activity file: outputs of [llength $guessed] of [llength $registers] registers, such as $first"
+    }
 }"""
 
     def read_saif(self, path: str, scope: str) -> None:
-        """Read the activity of a SAIF file, and after an RTL simulation work out the inverted outputs of registers."""
+        """Read a SAIF file, and after an RTL simulation work out the register outputs that it does not name."""
         self.verbose_append(f"read_activity_file -reset -format SAIF {os.path.join(os.getcwd(), path)} -scope {scope}")
         if self.get_setting("power.inputs.activity_from") == "rtl":
-            if self.INVERTED_OUTPUTS not in self.output:
-                self.append(self.INVERTED_OUTPUTS)
-            self.verbose_append("set_inverted_outputs")
+            if self.REGISTER_OUTPUTS not in self.output:
+                self.append(self.REGISTER_OUTPUTS)
+            self.verbose_append("set_register_outputs")
 
     def average_power(self) -> bool:
         """Average power of every SAIF file, from the number of times that each net toggles."""
@@ -856,6 +898,9 @@ class Voltus(HammerPowerTool, CadenceTool):
 
         HammerVLSILogging.enable_colour = True
         HammerVLSILogging.enable_tag = True
+
+        for registers in dict.fromkeys(re.findall(r"^Not in the activity file: (.*\S)", output, re.M)):
+            self.logger.warning(f"The RTL simulation gives no activity for {registers}. Voltus guesses their power.")
 
         older = self._reports_older_than(power_tcl_filename)
         if older:
