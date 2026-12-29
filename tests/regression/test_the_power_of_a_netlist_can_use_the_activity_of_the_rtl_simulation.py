@@ -327,8 +327,7 @@ def test_sim_rtl_stops_when_make_gives_it_the_config_of_another_simulation(tmp_p
     ("vcs", "rtl", "rtl", True), ("vcs", "rtl", None, False), ("vcs", "par", "rtl", False),
     ("xcelium", "rtl", "rtl", True), ("xcelium", "rtl", None, False), ("xcelium", "par", "rtl", False)])
 @pytest.mark.parametrize("mode", ["full", "time"])
-def test_the_rtl_simulation_records_registers_in_arrays_too(tmp_path, monkeypatch, tool, level, source, arrays,
-                                                            mode) -> None:
+def test_the_rtl_simulation_records_every_register(tmp_path, monkeypatch, tool, level, source, arrays, mode) -> None:
     driver = _driver(tmp_path, source, False, **{
         "vlsi.core.sim_tool": f"hammer.sim.{tool}", "sim.inputs.level": level, "sim.inputs.top_module": "Top",
         "sim.inputs.input_files": [str(tmp_path / "top.v")], "sim.inputs.tb_name": "bench", "sim.inputs.tb_dut": "dut",
@@ -346,8 +345,8 @@ def test_the_rtl_simulation_records_registers_in_arrays_too(tmp_path, monkeypatc
     Path(sim.simulator_executable_path).write_text("")
     sim.run_simulation()
     commands = [line for line in Path(sim.run_tcl_path).read_text().splitlines() if line.startswith("power ")]
-    first = {True: ["power -gate_level rtl_on mda"], False: ["power -gate_level on"] if level == "par" else []}[arrays]
-    assert commands == [*first, "power dut", "power -report ucli.saif 1e-9 dut"]
+    first = {True: ["power -gate_level rtl_on mda sv"], False: ["power -gate_level on"] if level == "par" else []}[arrays]
+    assert commands == [*first, "power bench.dut", "power -report ucli.saif 1e-9 bench.dut"]
 
 
 # --------------------------------------------------------------------------- the setting

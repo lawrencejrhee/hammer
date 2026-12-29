@@ -14,6 +14,7 @@ import hammer.utils as hammer_utils
 import hammer.tech as hammer_tech
 from hammer.tech import HammerTechnologyUtils
 
+import itertools
 import os
 import re
 import shutil
@@ -72,6 +73,13 @@ class VCS(HammerSimTool, SynopsysTool):
         return os.path.join(self.run_dir, "run.tcl")
 
     @property
+    def dut_path(self) -> str:
+        """The path of the design from the top, because the simulator may start in a package."""
+        tb_name = self.get_setting("sim.inputs.tb_name")
+        tb_dut = self.get_setting("sim.inputs.tb_dut")
+        return tb_dut if not tb_name or f"{tb_dut}.".startswith(f"{tb_name}.") else f"{tb_name}.{tb_dut}"
+
+    @property
     def env_vars(self) -> Dict[str, str]:
         v = dict(super().env_vars)
         v["VCS_HOME"] = self.get_setting("sim.vcs.vcs_home")
@@ -90,7 +98,7 @@ class VCS(HammerSimTool, SynopsysTool):
         if self.level == FlowLevel.RTL:
             return True
 
-        tb_prefix = self.get_setting("sim.inputs.tb_dut")
+        tb_prefix = self.dut_path
         force_val = self.get_setting("sim.inputs.gl_register_force_value")
 
         abspath_seq_cells = os.path.join(os.getcwd(), self.seq_cells)
@@ -246,10 +254,27 @@ class VCS(HammerSimTool, SynopsysTool):
         output = self.run_executable(args, cwd=cwd)
         status = self.attr_getter("_exit_status", 0)
         if status == 0 and not re.search(r"^Error: script .* stopped at line \d+", output, re.M):
+            if self.level == FlowLevel.RTL and self.get_setting("power.inputs.activity_from") == "rtl":
+                self.number_enum_bits(os.path.join(cwd, "ucli.saif"))
             return True
         self.logger.error(f"The simulation in {cwd} did not run to its end (exit status {status}), "
                           f"see the messages above")
         return False
+
+    def number_enum_bits(self, saif: str) -> None:
+        """VCS gives all bits of an enum one name, the highest bit first. Add the numbers that the netlist uses."""
+        if not os.path.exists(saif):
+            return
+        with open(saif) as f:
+            lines = f.readlines()
+        opened = [index for index, line in enumerate(lines) if line.count("(") == 1 and ")" not in line]
+        for name, same in itertools.groupby(opened, key=lambda index: lines[index]):
+            bits = list(same)
+            for number, index in enumerate(reversed(bits)):
+                if len(bits) > 1:
+                    lines[index] = f"{name.rstrip()}\\[{number}\\]\n"
+        with open(saif, "w") as f:
+            f.writelines(lines)
 
     def simulate_benchmark(self, args: List[str], cwd: str) -> None:
         """ Run a simulation in a process of its own, which then tells by its exit status how it ended. """
@@ -266,7 +291,7 @@ class VCS(HammerSimTool, SynopsysTool):
         exec_flags = self.get_setting("sim.inputs.execution_flags", [])
         exec_flags_append = self.get_setting("sim.inputs.execution_flags_append", [])
         force_regs_filename = self.force_regs_file_path
-        tb_prefix = self.get_setting("sim.inputs.tb_dut")
+        tb_prefix = self.dut_path
         saif_mode = self.get_setting("sim.inputs.saif.mode")
         saif_start_time: Optional[str] = None
         saif_end_time: Optional[str] = None
@@ -303,7 +328,7 @@ class VCS(HammerSimTool, SynopsysTool):
                     pass
                 # start saif
                 if self.get_setting("power.inputs.activity_from") == "rtl":
-                    find_regs_run_tcl.append("power -gate_level rtl_on mda")  # also registers in arrays
+                    find_regs_run_tcl.append("power -gate_level rtl_on mda sv")  # also arrays and SystemVerilog types
                 find_regs_run_tcl.append("power {dut}".format(dut=tb_prefix))
                 find_regs_run_tcl.append("config endofsim noexit")
                 if saif_mode == "time":

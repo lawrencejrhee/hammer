@@ -105,7 +105,8 @@ def test_vcs_gets_the_escaped_names(tmp_path) -> None:
         "sim.inputs.top_module": "top",
         "sim.inputs.input_files": [str(tmp_path / "top.v")],
         "sim.inputs.level": "syn",
-        "sim.inputs.tb_dut": "bench.dut",
+        "sim.inputs.tb_name": "bench",
+        "sim.inputs.tb_dut": "dut",
         "sim.inputs.gl_register_force_value": 0,
         "sim.inputs.all_regs": str(tmp_path / "regs.json"),
         "sim.inputs.seq_cells": str(tmp_path / "cells.json")})

@@ -629,7 +629,8 @@ class HammerDriver:
         power_tool.sdc = self.database.get_setting("power.inputs.sdc", nullvalue="")
         power_tool.top_module = self.database.get_setting("power.inputs.top_module", nullvalue="")
         power_tool.tb_name = self.database.get_setting("power.inputs.tb_name", nullvalue="")
-        power_tool.tb_dut = self.database.get_setting("power.inputs.tb_dut", nullvalue="")
+        power_tool.tb_dut = self.database.get_setting("power.inputs.tb_dut", nullvalue="") \
+            .removeprefix(f"{power_tool.tb_name}.")
 
         missing_inputs = False
         if power_tool.flow_database == "" and len(power_tool.input_files) == 0:
