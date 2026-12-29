@@ -222,6 +222,9 @@ class VCS(HammerSimTool, SynopsysTool):
         if os.path.exists(os.path.join(self.run_dir, "csrc")):
             shutil.rmtree(os.path.join(self.run_dir, "csrc"))
 
+        # With what is left of the last build, VCS would not build the simulator when no file has changed.
+        shutil.rmtree(f"{self.simulator_executable_path}.daidir", ignore_errors=True)
+
         # Generate a simulator
         self.run_executable(args, cwd=self.run_dir)
 
