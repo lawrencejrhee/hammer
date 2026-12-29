@@ -611,7 +611,7 @@ class Voltus(HammerPowerTool, CadenceTool):
         names = self.report_names(self.saifs, 2)
         for saif_path in self.saifs:
             verbose_append("set_dynamic_power_simulation -reset")
-            verbose_append("read_activity_file -reset -format SAIF {SAIF_PATH} -scope {TESTBENCH}".format(SAIF_PATH=os.path.join(os.getcwd(), saif_path), TESTBENCH=tb_scope))
+            self.read_saif(saif_path, tb_scope)
             saif_file = names[saif_path]
             # Report based on MMMC mode
             if not corners:
@@ -631,6 +631,39 @@ class Voltus(HammerPowerTool, CadenceTool):
 
         return True
 
+    # Voltus would give the inverted outputs, which the RTL does not name, a default activity that Innovus saves.
+    INVERTED_OUTPUTS = r"""proc set_inverted_outputs {} {
+    propagate_activity
+    set values {}
+    foreach register [get_db insts -if {.base_cell.is_flop == true || .base_cell.is_latch == true}] {
+        set outputs [get_db $register .pins -if {.direction == out}]
+        if {[llength $outputs] != 2} { continue }
+        foreach {known other} [concat $outputs [lreverse $outputs]] {
+            if {[get_db $known .net.power_toggle_rate_source] ne "activity_file"} { continue }
+            set source [get_db $other .net.power_toggle_rate_source]
+            if {$source ni {sequential_activity propagation user_defined_activity}} { continue }
+            set inverted 0
+            set states {}
+            foreach pin [list $known $other] {
+                incr inverted [regsub -all {[!'N]} [get_db [lindex [get_db $pin .lib_pins] 0] .function] {} state]
+                lappend states [regsub -all {[^A-Za-z0-9]} $state {}]
+            }
+            if {[lindex $states 0] ne [lindex $states 1] || $inverted % 2 == 0} { continue }
+            set duty [expr {1 - [get_db $known .net.power_duty_cycle]}]
+            lappend values [get_db $other .name] $duty [get_db $known .net.power_toggle_rate]
+        }
+    }
+    foreach {pin duty rate} $values { set_switching_activity -pin $pin -duty $duty -transition_density $rate }
+}"""
+
+    def read_saif(self, path: str, scope: str) -> None:
+        """Read the activity of a SAIF file, and after an RTL simulation work out the inverted outputs of registers."""
+        self.verbose_append(f"read_activity_file -reset -format SAIF {os.path.join(os.getcwd(), path)} -scope {scope}")
+        if self.get_setting("power.inputs.activity_from") == "rtl":
+            if self.INVERTED_OUTPUTS not in self.output:
+                self.append(self.INVERTED_OUTPUTS)
+            self.verbose_append("set_inverted_outputs")
+
     def average_power(self) -> bool:
         """Average power of every SAIF file, from the number of times that each net toggles."""
         if not self.analyzes("average"):
@@ -644,8 +677,7 @@ class Voltus(HammerPowerTool, CadenceTool):
             corners = [corner for corner in corners if corner.type is MMMCCornerType.Extra] or corners
         views = [f"{corner.name}.{corner.type.name.lower()}_view" for corner in corners]
         for path, name in self.report_names(self.saifs, 2).items():
-            saif = os.path.join(os.getcwd(), path)
-            self.verbose_append(f"read_activity_file -reset -format SAIF {saif} -scope {scope}")
+            self.read_saif(path, scope)
             for view in views:
                 self.verbose_append(f"report_power -view {view} -out_dir averagePowerReports.{name}.{view}")
             if not views:

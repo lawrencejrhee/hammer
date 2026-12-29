@@ -263,8 +263,9 @@ power.voltus.analyses: ["average"]
 sim.inputs.saif.mode: "full"
 ```
 
-On a small RISC-V CPU, a program of 440,000 cycles then took 1.5 minutes instead of
-12. The power came out 1 to 4% higher, depending on the program.
+On a RISC-V CPU, a program of 29 million cycles then took 7 minutes instead of 8
+hours. The power after layout was within 5% of the slow way, and after synthesis 5
+to 8% higher.
 
 `sim-rtl` must run with the clock period that the netlist is made for. The tests of
 `sim.tests.suites` record no activity. To measure such a program, set
