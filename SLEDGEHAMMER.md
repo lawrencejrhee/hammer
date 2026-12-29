@@ -264,8 +264,10 @@ sim.inputs.saif.mode: "full"
 ```
 
 On a RISC-V CPU, a program of 29 million cycles then took 7 minutes instead of 8
-hours. The power after layout was within 5% of the slow way, and after synthesis 5
-to 8% higher.
+hours. This power is an estimate: `sim-rtl` has no gates, so Voltus works out how
+often each gate toggles. On 18 designs, the power after layout was off by 7% on
+average and by 26% at most. Measure one short program the slow way too, to see how
+far off your design is.
 
 `sim-rtl` must run with the clock period that the netlist is made for. The tests of
 `sim.tests.suites` record no activity. To measure such a program, set
