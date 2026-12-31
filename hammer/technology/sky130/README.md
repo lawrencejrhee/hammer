@@ -143,7 +143,16 @@ fits your macros:
 | Sram22 from 2024, without these pins | ``extra/sram22/sram-cache.json`` |
 | OpenRAM | ``extra/openram/sram-cache.json`` |
 
-Hammer logs a warning when the list and the macros differ in the pins.
+Hammer logs a warning when the list and the macros differ in the pins. When ``vlsi.inputs.sram_parameters`` has the
+whole Sram22 list of the other version, it also loads the macros of the list that fits. Chipyard writes the pins into
+the design before Hammer starts, so there you have to name the list for the macros from 2024 yourself:
+
+```shell
+export SMEMS_CACHE=/path/to/hammer/hammer/technology/sky130/extra/sram22/sram-cache.json
+```
+
+Set it in every shell that runs ``make``. If the design was already built with the other list, run ``make clean`` first.
+
 To put other macros into ``sram-cache.json``, edit ``sram_compiler/sram22-srams.txt``
 and run ``sram_compiler/sram-cache-gen.py`` (run it without arguments for usage information).
 
