@@ -432,6 +432,9 @@ class HammerTechnology:
         self.time_unit: Optional[str] = None
         self.cap_unit: Optional[str] = None
 
+    # True when the package has a .tech.json or .tech.yml, which load_from_module reads into self.config
+    has_config_file = False
+
     def gen_config(self) -> None:
         """For subclasses to set self.config (type: TechConfig) directly, instead of from static JSON file"""
         pass
@@ -452,6 +455,7 @@ class HammerTechnology:
         tech_json = importlib.resources.files(tech_module) / f"{technology_name}.tech.json"
         tech_yaml = importlib.resources.files(tech_module) / f"{technology_name}.tech.yml"
 
+        tech.has_config_file = tech_json.is_file() or tech_yaml.is_file()
         if tech_json.is_file():
             tech.config = TechConfig.model_validate_json(tech_json.read_text())
             return tech

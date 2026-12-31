@@ -11,8 +11,9 @@ import re
 import threading
 from pathlib import Path
 from typing import List
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Tuple
 
+from hammer.config import load_config_from_defaults, unpack
 from hammer.tech import (
     Corner,
     Decimal,
@@ -60,10 +61,45 @@ class SKY130Tech(HammerTechnology):
     """
 
     override_with_cached_files = True
-    
+
+    # For technologies that extend this class with a config of their own
+    library_name = "sky130_fd_sc_hd"
+    use_sram22 = False
+
+    @property
+    def has_own_config(self) -> bool:
+        """True for a technology that extends this class and has its own .tech.json."""
+        return self.has_config_file and self.package != __name__
+
+    def get_config(self) -> Tuple[List[dict], List[dict]]:
+        """The defaults of the package. A technology that extends this class has its own defaults.yml: put the settings
+        of this class that it leaves out before them."""
+        configs, types = super().get_config()
+        if self.package == __name__:
+            return configs, types
+        own = {key for config in configs for key in unpack(config)} - {"_config_path"}
+        names = ("technology.sky130.", "drc.pegasus.exclude_io_cells", "lvs.pegasus.add_130a_primitives", "_config_path")
+
+        def missing(base: List[dict]) -> List[dict]:
+            return [{key: value for key, value in unpack(config).items()
+                     if key.startswith(names) and key.removesuffix("_meta") not in own} for config in base]
+
+        base_configs, base_types = load_config_from_defaults(__name__, types=True)
+        return missing(base_configs) + configs, missing(base_types) + types
+
+    def override_tech_libraries(self) -> None:
+        # Another .tech.json names the cached files that it wants. Its own files may have the names of cached ones.
+        name = "override_with_cached_files"
+        if self.has_own_config and name not in vars(self) and \
+                next(cls for cls in type(self).__mro__ if name in vars(cls)) is SKY130Tech:
+            self.override_with_cached_files = False
+        super().override_tech_libraries()
+
     def gen_config(self) -> None:
         """Generate the tech config, based on the library type selected"""
-        
+        if self.has_own_config and type(self).gen_config is SKY130Tech.gen_config:
+            return
+
         slib = self.get_setting("technology.sky130.stdcell_library")
         SKY130A = self.get_setting("technology.sky130.sky130A")
         SKY130_CDS = self.get_setting("technology.sky130.sky130_cds")
@@ -714,6 +750,8 @@ class SKY130Tech(HammerTechnology):
         ]
 
     def post_install_script(self) -> None:
+        self.library_name = self.get_setting("technology.sky130.stdcell_library")
+        self.use_sram22 = os.path.exists(self.get_setting("technology.sky130.sram22_sky130_macros") or "")
         # check whether variables were overriden to point to a valid path
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_fd_sc_hd":
             self.setup_cdl()
@@ -780,9 +818,13 @@ class SKY130Tech(HammerTechnology):
             # sky130_fd_pr__special_* devices that a substring rename would mangle, and
             # the core override would swap it for a cached CDL of the same name. So
             # cache none, and drop one that a run with another LVS tool left behind.
-            if dest_path.exists():
-                dest_path.unlink()
-            return
+            # A .tech.json that was made for ucb-bar/hammer names the cached CDL.
+            if not self.has_own_config:
+                if dest_path.exists():
+                    dest_path.unlink()
+                return
+            pmos = "pfet_01v8_hvt"
+            nmos = "nfet_01v8"
         else:
             pmos = "pfet_01v8_hvt"
             nmos = "nfet_01v8"
@@ -800,6 +842,8 @@ class SKY130Tech(HammerTechnology):
                     # those transistors (in 67 flop, latch and clock-gate cells) as plain
                     # nfet_01v8 / pfet_01v8_hvt, so the schematic has to name them that way.
                     line = re.sub(r"\bspecial_(nfet_01v8|pfet_01v8_hvt)\b", r"\1", line)
+                elif lvs_tool == "hammer.lvs.netgen":
+                    line = re.sub(r"\b((special_)?(nfet_01v8|pfet_01v8_hvt))\b", r"sky130_fd_pr__\1", line)
                 out.append(line)
         _write_cache_file(dest_path, "".join(out))
 
@@ -2303,19 +2347,23 @@ LVS_DECK_SCRUB_LINES = [
 
 def setup_calibre_lvs_deck(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Modify Calibre LVS deck for LVS only"
-    dest_path = os.path.join(ht.technology.cache_dir, "lvsControlFile_s8")
-    if dest_path not in [deck.path for deck in ht.get_lvs_decks()]:
-        return True
     source_paths = ht.get_setting("technology.sky130.lvs_deck_sources") or []
-    try:
-        deck = Path(source_paths[0]).read_text(errors="replace")
-    except (IndexError, OSError):
-        ht.logger.error(f"There is no Calibre LVS deck {source_paths}: set technology.sky130.lvs_deck_sources")
-        return False
-    ht.logger.info(f"Modifying LVS deck: {source_paths[0]} -> {dest_path}")
     # Remove conflicting specification statements found in PDK LVS decks
     pattern = ".*({}).*\n".format("|".join(LVS_DECK_SCRUB_LINES))
-    _write_cache_file(dest_path, re.sub(pattern, "", deck) + LVS_DECK_INSERT_LINES)
+    used_paths = [deck.path for deck in ht.get_lvs_decks()]
+    for i, lvs_deck in enumerate(ht.technology.config.lvs_decks or []):
+        dest_path = lvs_deck.path
+        if dest_path not in used_paths or not dest_path.startswith(os.path.join(ht.technology.cache_dir, "")):
+            continue
+        if i >= len(source_paths) and os.path.isfile(dest_path) and getattr(ht.technology, "has_own_config", False):
+            continue  # The technology that extends SKY130Tech wrote it
+        try:
+            deck = Path(source_paths[i]).read_text(errors="replace")
+        except (IndexError, OSError):
+            ht.logger.error(f"There is no Calibre LVS deck {source_paths}: set technology.sky130.lvs_deck_sources")
+            return False
+        ht.logger.info(f"Modifying LVS deck: {source_paths[i]} -> {dest_path}")
+        _write_cache_file(dest_path, re.sub(pattern, "", deck) + LVS_DECK_INSERT_LINES)
     return True
 
 

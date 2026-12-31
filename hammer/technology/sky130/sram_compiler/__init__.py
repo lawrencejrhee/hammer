@@ -162,8 +162,11 @@ class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
             if not os.path.exists(gds_file) and os.path.exists(gds_file + ".gz"):
                 gds_file += ".gz"
 
-            # sram22.spice, which the technology loads, has the netlists of all macros
-            merged_spice = os.path.isfile(os.path.join(base_dir, "sram22.spice"))
+            # sram22.spice has the netlists of all macros. The technology loads it, but not with another .tech.json.
+            spice_file: Optional[str] = "{b}/{n}/{n}.spice".format(b=base_dir, n=sram_name)
+            merged_spice = os.path.join(base_dir, "sram22.spice")
+            if os.path.isfile(merged_spice):
+                spice_file = merged_spice if getattr(self.technology, "has_own_config", False) else None
 
             return ExtraLibrary(
                 prefix=None,
@@ -172,7 +175,7 @@ class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
                     nldm_liberty_file=lib_path,
                     lef_file="{b}/{n}/{n}.lef".format(b=base_dir, n=sram_name),
                     gds_file=gds_file,
-                    spice_file=None if merged_spice else "{b}/{n}/{n}.spice".format(b=base_dir, n=sram_name),
+                    spice_file=spice_file,
                     verilog_sim="{b}/{n}/{n}.v".format(b=base_dir, n=sram_name),
                     corner=Corner(
                         nmos=speed_name,
