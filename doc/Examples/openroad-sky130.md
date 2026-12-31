@@ -45,7 +45,7 @@ cd ./build-sky130-or/pass/drc-rundir
 
 # View LVS results:
 cd ./build-sky130-or/pass/lvs-rundir
-./generated-scripts/open_chip
+./generated-scripts/view_lvs
 ```
 
 Congrats, you've just run your ``pass`` design from RTL to GDS with Hammer!
@@ -57,7 +57,7 @@ At this point, you should go through the [Hammer End-to-End Integration Tests](h
 
 ### Commercial flow
 
-This flow may be run with commercial tools by setting the Make variable ``tools=cm``, which selects the tool plugins via ``configs-tools/cm.yml``.
+This flow may be run with commercial tools by setting the Make variable ``tools=cm``, which selects the tool plugins via ``configs-tool/cm.yml``.
 You will need to create a custom environment YAML file with your environment configuration, in ``configs-env/<my_custom>-env.yml``.
 As a minimum, you must specify YAML keys below for the CAD tool licenses and versions/paths of the tools you are using,
 see examples in ``configs-env/``.
@@ -78,7 +78,7 @@ see examples in ``configs-env/``.
     sim.vcs.version: ""
     synthesis.genus.version: "" # NOTE: for genus/innovus/joules, must specify binary path if version < 221
     par.innovus.version: ""
-    power.joules.joules_bin: ""
+    power.joules.version: ""
 ```
 
 Now re-run a similar flow as before, but pointing to your environment and the commercial tool plugins:
@@ -88,9 +88,9 @@ make design=pass pdk=sky130 tools=cm env=<my_custom> build
 ```
     
 
-Running DRC/LVS with commercial tools requires access to an NDA-version of the Skywater PDK.
-We support running DRC/LVS with either Cadence Pegasus or Siemens Calibre.
-See the [Sky130 documentation](https://hammer-vlsi.readthedocs.io/en/stable/Technology/Sky130.html) for how to point to the NDA PDKs and run DRC/LVS with their respective tools.
+DRC and LVS with ``tools=cm`` run in Cadence Pegasus, which needs Cadence's version of the PDK (``technology.sky130.sky130_cds``).
+Siemens Calibre needs the NDA version of the Skywater PDK (``technology.sky130.sky130_nda``) and the private ``hammer-mentor-plugins``.
+See ``hammer/technology/sky130/README.md`` for how to point to these PDKs.
 
 ### Chipyard flow
 

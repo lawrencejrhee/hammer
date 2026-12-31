@@ -174,11 +174,11 @@ class PegasusDRC(HammerDRCTool, CadenceTool):
         try:
             rules_dir = self.get_setting(
                 f"technology.{self.technology.name}.pegasus_drc_rules_dir"
-            )
+            ) or next((os.path.dirname(deck.path) for deck in self.get_drc_decks()), "")
         except KeyError:
-            rules_dir = None
-        if rules_dir:
-            v["PEGASUS_DRC"] = rules_dir
+            rules_dir = ""
+        if os.path.isdir(rules_dir):
+            v.setdefault("PEGASUS_DRC", rules_dir)
         return v
 
     @property

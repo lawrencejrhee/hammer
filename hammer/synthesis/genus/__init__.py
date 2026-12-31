@@ -2,7 +2,7 @@
 #
 #  See LICENSE for licence details.
 
-from hammer.vlsi import HammerTool, HammerToolStep, HammerToolHookAction, HierarchicalMode
+from hammer.vlsi import HammerTool, HammerToolStep, HammerToolHookAction, HierarchicalMode, HookLocation
 from hammer.utils import VerilogUtils
 from hammer.vlsi import HammerSynthesisTool, PlacementConstraintType
 from hammer.logging import HammerVLSILogging
@@ -29,7 +29,7 @@ class Genus(HammerSynthesisTool, CadenceTool):
         # Check that the regs paths were written properly if the write_regs step was run
         self.output_seq_cells = self.all_cells_path
         self.output_all_regs = self.all_regs_path
-        if self.ran_write_regs:
+        if self.ran_write_regs or self.reg_paths_as_printed(self.all_regs_path):
             if not os.path.isfile(self.all_cells_path):
                 raise ValueError("Output find_regs_cells.json %s not found" % (self.all_cells_path))
 
@@ -73,6 +73,9 @@ class Genus(HammerSynthesisTool, CadenceTool):
         outputs["synthesis.outputs.seq_cells"] = self.output_seq_cells
         outputs["synthesis.outputs.all_regs"] = self.output_all_regs
         outputs["synthesis.outputs.sdf_file"] = self.output_sdf_path
+        if self.hierarchical_mode.is_nonleaf_hierarchical():
+            # Unlike the output files, this netlist holds the interface logic of the blocks.
+            outputs["synthesis.outputs.netlist_with_ilms"] = self.mapped_v_path
         return outputs
 
     def tool_config_prefix(self) -> str:
@@ -117,16 +120,23 @@ class Genus(HammerSynthesisTool, CadenceTool):
         self.verbose_append("write_db -to_file pre_{step}".format(step=next.name))
         return True
 
+    def run_steps(self, steps: List[HammerToolStep], hook_actions: List[HammerToolHookAction] = []) -> bool:
+        # A hook can put another step in the place of run_genus.
+        self._launch_step = next((step for step in steps if step.name == "run_genus"), None)
+        for action in hook_actions:
+            if (action.location == HookLocation.ReplaceStep and self._launch_step is not None
+                    and action.target_name == self._launch_step.name):
+                self._launch_step = action.step
+        return super().run_steps(steps, hook_actions)
+
     def do_post_steps(self) -> bool:
         assert super().do_post_steps()
-        # run_genus is itself the final step of this plugin, so flow control
-        # that stops earlier (--to_step / --until_step / --only_step) would
-        # otherwise emit a truncated script and never launch the tool. Launch
-        # it here in that case, so a deliberate pause still executes the
-        # selected steps and leaves their checkpoints for a later resume.
-        if not getattr(self, "_ran_run_genus", False):
-            return self.run_genus()
+        # --to_step, --until_step and --only_step leave out the step that starts Genus, so run it here.
+        for step in self.steps_after_pause:
+            if step is self._launch_step:
+                assert step.func(self), "Step {step} failed!".format(step=step.name)
         return True
+
     @property
     def mapped_v_path(self) -> str:
         return os.path.join(self.run_dir, "{}.mapped.v".format(self.top_module))
@@ -212,8 +222,6 @@ class Genus(HammerSynthesisTool, CadenceTool):
             verbose_append("set_db lp_clock_gating_prefix  {CLKGATE}")
             verbose_append("set_db lp_insert_clock_gating  true")
             verbose_append("set_db lp_clock_gating_register_aware true")
-        else:
-            verbose_append("set_db lp_clock_gating_infer_enable false")
 
         # Set up libraries.
         # Read timing libraries.
@@ -502,7 +510,6 @@ set_db hinst:{inst} .preserve true
         return True
     
     def run_genus(self) -> bool:
-        self._ran_run_genus = True
         verbose_append = self.verbose_append
 
         """Close out the synthesis script and run Genus."""

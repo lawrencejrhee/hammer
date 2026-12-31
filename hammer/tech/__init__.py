@@ -231,6 +231,10 @@ class TechConfig(BaseModel):
     additional_drc_text: Optional[str] = None
 
 
+# Technology plugins import the class under either name.
+TechJSON = TechConfig
+
+
 def copy_library(lib: Library) -> Library:
     """Perform a deep copy of a Library."""
     return Library.model_validate_json(lib.model_dump_json())
@@ -290,6 +294,9 @@ class HammerTechnology:
     This can be overridden by add `__init__.py` to a specific technology like `technology/asap7/__init__.py`
     """
 
+    # A plugin sets this to True when the files in its cache_dir replace its libraries and decks of the same name.
+    override_with_cached_files: bool = False
+
     # Properties.
     @property
     def cache_dir(self) -> str:
@@ -336,7 +343,7 @@ class HammerTechnology:
 
         # if user has broken glass, map tech filename -> manual path
         if self.get_setting("vlsi.technology.manually_override_pdk_collateral"):
-            for lib in self.get_setting("vlsi.technology.override_libraries"):
+            for lib in self.get_setting("vlsi.technology.override_libraries") or []:
                 for key, path in lib['library'].items():
                     if isinstance(path, list): # path fname and fname to replace are different
                         fname = path[1]
@@ -363,7 +370,7 @@ class HammerTechnology:
                     fnames = [fname, fname.replace(".spice", ".cdl"), fname.replace(".cdl", ".spice")]
 
                     cached_paths = set(os.path.join(self.cache_dir, f) for f in fnames)
-                    cached_paths = [f for f in cached_paths if os.path.exists(f)]
+                    cached_paths = [f for f in cached_paths if self.override_with_cached_files and os.path.exists(f)]
 
                     # only allow 1 valid cached path, otherwise ambiguous
                     if len(cached_paths) > 1:

@@ -111,6 +111,16 @@ class TestStepFlags:
         assert self._flags(dag, "par-to-drc", "par") == []
         assert self._flags(dag, "hier-par-to-syn", "par") == []
 
+    def test_step_flags_leave_the_blocks_below_the_named_one_alone(self, dag) -> None:
+        def flags(module: str, **conf) -> list:
+            conf = {"par": True, "from_step": "clock_tree", "steps_stage": "par", **conf}
+            cmd = dag("run_hammer_action", conf, f"par-{module}", ["-p", "x.json"], task_id=f"module_{module}.par")
+            return cmd[cmd.index("--obj_dir") - 2:cmd.index("--obj_dir")] if "--from_step" in cmd else []
+
+        assert flags("top", modules=["top"]) == ["--from_step", "clock_tree"]
+        assert flags("leaf", modules=["top"]) == []
+        assert flags("top") == flags("leaf") == ["--from_step", "clock_tree"]
+
     def test_step_flags_flat(self, dag) -> None:
         assert self._flags(dag, "syn", "syn") == ["--from_step", "syn_map"]
         assert self._flags(dag, "par", "syn") == []

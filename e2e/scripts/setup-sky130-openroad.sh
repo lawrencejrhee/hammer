@@ -26,7 +26,7 @@ cd ${e2e_dir}
 export ENV_YML=${e2e_dir}/configs-env/my-env.yml
 echo "# My environment configs" > $ENV_YML
 echo "# pdk" > $ENV_YML
-echo "technology.sky130.sky130A: ${PREFIX}/share/pdk/sky130A" >> $ENV_YML
+echo "technology.sky130.sky130A: ${PREFIX}/conda-sky130/share/pdk/sky130A" >> $ENV_YML
 echo "technology.sky130.sram22_sky130_macros: ${PREFIX}/sram22_sky130_macros" >> $ENV_YML
 echo "" >> $ENV_YML
 echo "# tools" >> $ENV_YML

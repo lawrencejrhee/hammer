@@ -249,6 +249,8 @@ def main(args) -> int:
                                     "(optional) input post-synthesis SDC constraint file"),
                                 InterfaceVar("spefs", "Optional[List]",
                                     "(optional) list of SPEF files"),
+                                InterfaceVar("post_par_sdcs", "Optional[List]",
+                                    "(optional) list of SDC files from place and route, one for each analysis view"),
                                 InterfaceVar("sdf_file", "Optional[str]",
                                     "(optional) input SDF file"),
                                 InterfaceVar("def_file", "Optional[str]",

@@ -22,3 +22,17 @@ sim.xcelium:
 
   compile_opts: Optional[list[str]]
   elab_opts: Optional[list[str]]
+
+sim.inputs.waveform:
+  # Type of the dump: "VCD", "EVCD" or "SHM". Nothing is dumped if null.
+  type: Optional[str]
+  # Name of the dump without its extension
+  dump_name: str
+  # If true, compress the dump.
+  compression: bool
+  # Scopes and signals to dump, each given to a probe command of its own
+  probe_paths: Optional[list[str]]
+  # Further Tcl commands to run before the simulation starts
+  tcl_opts: Optional[list[str]]
+  # Size of one SHM file
+  shm_incr: str

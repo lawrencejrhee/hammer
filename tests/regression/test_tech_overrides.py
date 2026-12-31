@@ -29,6 +29,7 @@ class TestOverrideTechLibraries(HasGetTech):
         tech = self.get_tech(hammer_tech.HammerTechnology.load_from_module(name))
         tech.logger = HammerVLSILogging.context("tech")
         tech.cache_dir = tech_dir
+        tech.override_with_cached_files = True
         with open(os.path.join(tech_dir, "tech.lef"), "w") as f:
             f.write("VERSION 5.8 ;\n")
         database = hammer_config.HammerDatabase()

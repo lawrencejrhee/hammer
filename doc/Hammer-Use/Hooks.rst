@@ -34,6 +34,7 @@ All of the hook methods specified this way are targetable by other hooks.
 
 Sometimes, CAD tools do not save certain settings into checkpoint databases.
 As a result, when for example a ``--from_step`` is called, the setting will not be applied when the database from which to continue the flow is read in.
+The same happens after a failed ``syn`` or ``par``, because the next run goes on from the last saved database by itself (not in ``hammer`` mode).
 To get around this, a concept of "persistence" is implemented with the following methods:
 
 * ``make_persistent_hook(<hook_method>)``: this inserts the hook method at the beginning of any tool invocation, regardless of which steps/hooks are run
@@ -48,23 +49,25 @@ Some examples of these methods are found in the Chipyard example, linked above.
 
 A list of these hooks must be provided in an implementation of method such as ``get_extra_par_hooks`` in the command-line driver. This new file becomes the entry point into Hammer, overriding the default ``hammer-vlsi`` executable.
 
+If a hook starts a program that writes a file, let it write into the run folder, ``x.run_dir``. A file elsewhere counts as an input of the stage, which runs again each time the content of the file changes.
+
 Technology, Tool, and User-Provided Hooks
 -----------------------------------------
 
 .. note::
     Hooks may be provided by the technology plugin, the tool plugin, and/or the user. The order of step & hook priority is as follows, from lowest to highest:
     
-    #. Technology default steps
-    #. Technology plugin hooks
+    #. Tool default steps
     #. Tool plugin hooks
+    #. Technology plugin hooks
     #. User hooks
 
-A technology plugin specifies hooks in its ``__init__.py`` (as a method inside its subclass of ``HammerTechnology``). It should implement a ``get_tech_<action>_hooks(self, tool_name: str)`` method. The tool name parameter may be checked by the hook implementation because multiple tools may implement the same action. Technology plugin hooks may only target tool default steps to insert/replace.
+A technology plugin specifies hooks in its ``__init__.py`` (as a method inside its subclass of ``HammerTechnology``). It should implement a ``get_tech_<action>_hooks(self, tool_name: str)`` method. The tool name parameter may be checked by the hook implementation because multiple tools may implement the same action. Technology plugin hooks may target tool default steps and tool plugin hooks to insert/replace.
 
 The included ASAP7 technology plugin provides an example of how to inject two different types of hooks: 1) a persistent hook invoked anytime after the ``init_design`` step to set top & bottom routing layers, and 2) two post-insertion hooks, one to modify the floorplan for DRCs and the other to scale down a GDS post-place-and-route using the ``gdstk`` or ``gdspy`` GDS manipulation utilities.
 Note that the persistent hook that is included does not necessarily need to be persistent (Innovus does retain this setting in snapshot databases), but it serves as an example for building your own tech plugin.
 
-A tool plugin specifies hooks in its ``__init__.py`` (as a method inside its subclass of ``HammerTool``). It should implement a ``get_tool_hooks(self)`` method. In contrast to the tech-supplied hooks, the action name and tool name are not specified because a tool instance can only correspond to a single action. Tool plugin hooks may target its own default steps and technology plugin hooks to insert/replace.
+A tool plugin specifies hooks in its ``__init__.py`` (as a method inside its subclass of ``HammerTool``). It should implement a ``get_tool_hooks(self)`` method. In contrast to the tech-supplied hooks, the action name and tool name are not specified because a tool instance can only correspond to a single action. Tool plugin hooks may only target the tool's own default steps to insert/replace.
 
 A user specifies hooks in the command-line driver and should implement a ``get_extra_<action>_hooks(self)`` method. User hooks may target tool default steps, technology plugin hooks, and tool plugin hooks to insert/replace. A good example is the ``example-vlsi`` file in the Chipyard example, which implements a ``get_extra_par_hooks(self)`` method that returns a list of hook inclusion methods. 
 

@@ -33,9 +33,13 @@ STA Input Keys
 
         * List of paths to all spef (parasitic extraction) files for the design. This list may include a spef file per MMMC corner. Paths may be relative to the directory in which hammer-vlsi is called.
 
+    * ``post_par_sdcs`` ([str])
+
+        * SDC files from P&R, one for each analysis view. Auto-populated after par-to-timing. Tempus takes the clock tree from them. Without them it times with ideal clocks and does not say so, for example when a hook replaces the P&R step ``write_design``.
+
     * ``sdf_file`` (str)
 
-        * Path to Standard Delay Format file. Auto-populated after syn-to-timing and par-to-timing.
+        * Path to Standard Delay Format file. Auto-populated after syn-to-timing. Tempus does not read it: it takes the delays from the libraries and, after P&R, from the SPEF files.
 
     * ``max_paths`` (int)
 
@@ -50,6 +54,8 @@ STA Outputs
 -------------------------------
 
 The STA tool produces reports in ``OBJ_DIR/timing-rundir/``. Outputs from advanced STA flows such as engineering change order (ECO) patches are not yet supported.
+
+With Tempus, ``timing.rpt`` holds the setup paths and ``hold.rpt`` the hold paths. Violated paths do not fail the stage, so read both.
 
 STA Commands
 -------------------------------

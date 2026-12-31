@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from hammer.config import HammerJSONEncoder
-from hammer.vlsi import CLIDriver, rtl_check
+from hammer.vlsi import CLIDriver, HammerTool, rtl_check
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +12,19 @@ def _isolated(monkeypatch):
     for name in ("HAMMER_PD_CACHE", "HAMMER_AIRFLOW_DESIGN", "HAMMER_SUBSTEP_RESUME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HAMMER_DB_CHECKPOINTS", "0")
+
+
+def _reads_its_input_files(x: HammerTool) -> bool:
+    """The check with which a tool plugin starts reading Verilog."""
+    return x.check_input_files([".v"])
+
+
+class ReadingDriver(CLIDriver):
+    def get_extra_synthesis_hooks(self):
+        return [HammerTool.make_pre_insertion_hook("step1", _reads_its_input_files)]
+
+    def get_extra_sim_hooks(self):
+        return [HammerTool.make_pre_insertion_hook("step1", _reads_its_input_files)]
 
 
 class Flow:
@@ -32,11 +45,11 @@ class Flow:
             **extra,
         }, cls=HammerJSONEncoder, indent=4))
 
-    def run(self, action: str, config: str) -> tuple:
+    def run(self, action: str, config: str, driver=CLIDriver) -> tuple:
         self.capsys.readouterr()
         with pytest.raises(SystemExit) as cm:
-            CLIDriver().main(args=[action, "-p", config, "-o", str(self.tmp / f"{action}-out.json"),
-                                   "--obj_dir", str(self.obj), "--log", str(self.tmp / "log.txt")])
+            driver().main(args=[action, "-p", config, "-o", str(self.tmp / f"{action}-out.json"),
+                                "--obj_dir", str(self.obj), "--log", str(self.tmp / "log.txt")])
         captured = self.capsys.readouterr()
         return cm.value.code, captured.out + captured.err
 
@@ -76,9 +89,9 @@ def test_a_later_stage_without_a_recorded_fingerprint_runs_without_one(tmp_path,
 def test_syn_still_fails_without_its_rtl(tmp_path, capsys) -> None:
     f = Flow(tmp_path, capsys)
     f.rtl.unlink()
-    code, out = f.run("syn", str(tmp_path / "config.json"))
+    code, out = f.run("syn", str(tmp_path / "config.json"), ReadingDriver)
     assert code == 1
-    assert "RTL file not found" in out
+    assert f"RTL file not found: {f.rtl}" in out and f"Input file {f.rtl} does not exist!" in out
 
 
 def test_par_skips_without_its_rtl_under_a_byte_fingerprint_with_include_dirs(tmp_path, capsys, monkeypatch) -> None:
@@ -107,6 +120,6 @@ def test_rtl_sim_still_fails_without_its_rtl(tmp_path, capsys) -> None:
                                   "sim.inputs.level": "rtl", "sim.inputs.input_files": [str(tmp_path / "top.v")],
                                   "sim.inputs.options": []})
     f.rtl.unlink()
-    code, out = f.run("sim", str(tmp_path / "config.json"))
+    code, out = f.run("sim", str(tmp_path / "config.json"), ReadingDriver)
     assert code == 1
-    assert "RTL file not found" in out
+    assert f"RTL file not found: {f.rtl}" in out and f"Input file {f.rtl} does not exist!" in out

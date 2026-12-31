@@ -5,17 +5,22 @@
 #  See LICENSE for licence details.
 
 # pylint: disable=invalid-name
+import contextlib
+import errno
+import hashlib
 import importlib.resources
 import json
 import numbers
 import os
 import re
+import shutil
+import time
 from pathlib import Path
 from decimal import Decimal
 from enum import Enum
 from importlib import resources
 from functools import lru_cache, reduce
-from typing import (Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional,
+from typing import (Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional,
                     Set, Tuple, Union)
 
 from hammer.logging import HammerVLSILogging, HammerVLSILoggingContext
@@ -71,6 +76,7 @@ class StageGraph():
                      self.formal_par, self.timing_par, self.drc, self.lvs]
                      
         self.stageTagTuple = ("synthesis", "sim", "par", "drc", "lvs", "power", "pcb", "formal", "timing")
+        self.stagePrefixes = tuple(tag + "." for tag in self.stageTagTuple)
 
         self.stageDict = {stage.name : stage for stage in self.stageList}
 
@@ -870,18 +876,84 @@ RUN_CONTROL_KEYS = frozenset({
 }) | frozenset(f"vlsi.core.stage_configs.{stage}" for stage in STAGE_CONFIG_STAGES)
 
 
+# The namespaces whose submit.* settings a tool, or a default for all tools, takes its submit command from.
+SUBMIT_NAMESPACES = frozenset(StageGraph().stageTagTuple) | {"sram_generator", "vlsi"}
+
+
 def run_control_keys(db: Mapping[str, Any]) -> FrozenSet[str]:
-    """RUN_CONTROL_KEYS, every <namespace>.submit.* key, and the keys a <namespace>.submit.settings names, found by
-    their equal non-empty list value since a resolved config keeps no crossref names."""
-    submit = {k for k in db if len(k.split(".")) > 2 and k.split(".")[1] == "submit"}
+    """RUN_CONTROL_KEYS, every submit.* key of SUBMIT_NAMESPACES, and the keys a <namespace>.submit.settings names,
+    found by their equal non-empty list value since a resolved config keeps no crossref names."""
+    submit = {k for k in db if len(k.split(".")) > 2 and k.split(".")[1] == "submit"
+              and k.split(".")[0] in SUBMIT_NAMESPACES}
     settings = [db[k] for k in submit if k.endswith(".submit.settings") and isinstance(db[k], list) and db[k]]
     named = {k for k, v in db.items() if isinstance(v, list) and v and v in settings}
     return RUN_CONTROL_KEYS | submit | named
 
 
+# The needsToRerun mark of a stage that has to run only if its settings are not those of its last run.
+OTHER_SETTINGS = "other settings"
+
+
 def dependency_record(obj_dir: str, block: Optional[str] = None) -> str:
     """The file that keeps what the stages last ran with: one per design, or one per block of a hierarchical design."""
     return os.path.join(obj_dir, f"master_database-{block}.json" if block else "master_database.json")
+
+
+RECORD_LOCK_SECONDS = 10.0
+
+
+@contextlib.contextmanager
+def record_lock(record: Path) -> Iterator[None]:
+    """Keep other stages from changing the record until the block ends. A lock that stays for RECORD_LOCK_SECONDS was
+    left by a stage that was killed, and in a folder where no file can be created there is no lock."""
+    lock = record.with_name(record.name + ".lock")
+    deadline = time.monotonic() + RECORD_LOCK_SECONDS
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            if time.monotonic() < deadline:
+                time.sleep(0.02)
+                continue
+        except OSError:
+            pass
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
+
+
+def write_record(record: Path, contents: str) -> None:
+    """Replace the record in one step, so that a stage that reads it never gets half of it and a full disk leaves the
+    old one. Where a file cannot take the place of the record, the record itself is written."""
+    target = Path(os.path.realpath(record))
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(contents)
+        if target.exists():
+            group = target.stat().st_gid
+            if tmp.stat().st_gid != group:
+                os.chown(tmp, -1, group)
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        record.write_text(contents)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def forget_settings_digest(record: Path, stage: str) -> None:
+    """Take out of the record what tells the settings of a stage's last run from other ones."""
+    with record_lock(record):
+        contents = json.loads(record.read_text())
+        if contents.pop(stage + ".needsToRerun.settings", None) is not None:
+            write_record(record, json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4,
+                                            separators=(',', ': ')))
 
 
 class HammerDatabase:
@@ -925,7 +997,9 @@ class HammerDatabase:
 
         self.stageGraph = StageGraph()
 
-        self._pending_master_db: Optional[Tuple[Path, str]] = None
+        self._pending_master_db: Optional[Tuple[Path, str, str, str]] = None
+        # The digests of the settings that the stage checked last has now and had in its last run by the record.
+        self.settings_digests: Tuple[Optional[str], Optional[str]] = (None, None)
 
         self._hammer_dir: Optional[str] = None
 
@@ -1269,6 +1343,14 @@ class HammerDatabase:
         else:
             return obj
 
+    def _settings_digest(self, tag: str, settings: Dict[str, Any]) -> str:
+        """What tells the settings that count for a stage with this tag from other ones."""
+        left_out = run_control_keys(settings) | {"vlsi.hammer_dir"}
+        own = {k: v for k, v in settings.items()
+               if k not in left_out and not k.startswith((tag + ".outputs", "vlsi.builtins."))
+               and (k.startswith(tag + ".") or not k.startswith(self.stageGraph.stagePrefixes))}
+        return hashlib.sha256(json.dumps(own, sort_keys=True).encode()).hexdigest()
+
     def stage_change_check(self, stage: str, filename: str = "master_database.json", force: bool = False,
                            config_json: Optional[str] = None) -> bool:
         """
@@ -1302,12 +1384,23 @@ class HammerDatabase:
         affectedStages = set()
         stagePath = set()
 
-        new_db_contents = json.loads(config_json if config_json is not None else self.get_database_json())
+        config_json = config_json if config_json is not None else self.get_database_json()
+        new_db_contents = json.loads(config_json)
         # vlsi.builtins.* describe the config files given, not the design, and differ between syn's and par's inputs.
         _MASTER_DB_SKIP_KEYS = ({"vlsi.hammer_dir"} | run_control_keys(new_db_contents)
                                 | run_control_keys(master_db_contents or {})
                                 | {k for db in (new_db_contents, master_db_contents or {}) for k in db
                                    if k.startswith("vlsi.builtins.")})
+
+        rerun_mark = stage + ".needsToRerun"
+        settings_digest = self._settings_digest(self.stageGraph.stageDict[stage].tag, new_db_contents)
+        self.settings_digests = settings_digest, (master_db_contents or {}).get(rerun_mark + ".settings")
+        # The record keeps one value per setting, which another stage may have been given since this one ran.
+        if not force and master_db_contents and master_db_contents.get(rerun_mark) in (False, OTHER_SETTINGS) \
+                and master_db_contents.get(rerun_mark + ".settings") == settings_digest:
+            self._pending_master_db = None
+            print(f"Database unchanged, can skip {stage}")
+            return False
 
         def curStageCheck(tag:str, stage:str):
             keyChangeFlag = False
@@ -1332,7 +1425,7 @@ class HammerDatabase:
                         for stageNode in self.stageGraph.stageList:
                             if stageNode.tag == tag:
                                 affectedStages.add(stageNode.name)
-                elif(not setting.startswith(self.stageGraph.stageTagTuple)):
+                elif(not setting.startswith(self.stageGraph.stagePrefixes)):
                     if(setting not in master_db_contents):
                         keyChangeFlag = True
                         print(str(setting) + " DEBUG DEPENDENCY CHECK. OLD VALUE DOES NOT EXIST. NEW VALUE: " + str(value))
@@ -1351,7 +1444,7 @@ class HammerDatabase:
                 if setting in _MASTER_DB_SKIP_KEYS:
                     continue
                 if ".needsToRerun" in setting:    
-                    if setting.startswith(stage) and value:
+                    if setting == stage + ".needsToRerun" and value:
                         keyChangeFlag = True
                         print("DEBUG DEPENDENCY CHECK. NEEDS TO RERUN WAS TRUE")
                         # affectedSettings.append((setting,None,value))
@@ -1365,7 +1458,7 @@ class HammerDatabase:
                         for stageNode in self.stageGraph.stageList:
                             if stageNode.tag == tag:
                                 affectedStages.add(stageNode.name)
-                elif((not setting.startswith(self.stageGraph.stageTagTuple)) and (setting not in new_db_contents)):
+                elif((not setting.startswith(self.stageGraph.stagePrefixes)) and (setting not in new_db_contents)):
                     if master_db_contents[setting] != None:
                         keyChangeFlag = True
                         print(str(setting) + " DEBUG DEPENDENCY CHECK. OLD VALUE: " + str(master_db_contents[setting]) + ". NEW VALUE DOES NOT EXIST")
@@ -1375,8 +1468,11 @@ class HammerDatabase:
                             affectedStages.add(stageNode.name)
             return keyChangeFlag # ,affectedSettings
 
+        later_stages = set()
+
         def propagateChangeFlag(propStage:str):
             affectedStages.add(propStage)
+            later_stages.add(propStage)
             for laterStage in self.stageGraph.stageDict[propStage].next:
                 propagateChangeFlag(laterStage.name)
 
@@ -1402,7 +1498,9 @@ class HammerDatabase:
             for affectedStage in affectedStages:
                 if affectedStage != stage:
                     print("setting NeedsToReRun True for " + str(affectedStage))
-                    master_db_contents[affectedStage + ".needsToRerun"] = True
+                    earlier_mark = master_db_contents.get(affectedStage + ".needsToRerun")
+                    master_db_contents[affectedStage + ".needsToRerun"] = \
+                        affectedStage in later_stages or earlier_mark or OTHER_SETTINGS
                 else:
                     print("setting NeedsToReRun False for " + str(affectedStage))
                     master_db_contents[affectedStage + ".needsToRerun"] = False
@@ -1410,20 +1508,29 @@ class HammerDatabase:
                 print(f"Database changed, stages affected are {affectedStages}")
             else:
                 print(f"Forced rerun of {stage}, stages affected are {affectedStages}")
+            master_db_contents[rerun_mark + ".settings"] = settings_digest
             if self._hammer_dir is not None:
                 master_db_contents["vlsi.hammer_dir"] = self._hammer_dir
             master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-            self._pending_master_db = (master_path, master_db_contents_str)
+            self._pending_master_db = (master_path, master_db_contents_str, stage, config_json)
         else:
             self._pending_master_db = None
             print(f"Database unchanged, can skip {stage}")
         return config_change_flag or force
 
     def commit_master_database(self) -> None:
-        """Write the pending master database update to disk. Call only after a successful stage run."""
+        """Write the pending master database update to disk. Call only after a successful stage run.
+
+        The update is worked out again from what the file holds by now, since a stage that ran at the same time may have
+        written its own settings and marks into it.
+        """
         if self._pending_master_db is not None:
-            master_path, contents = self._pending_master_db
-            master_path.write_text(contents)
+            master_path, _, stage, config_json = self._pending_master_db
+            with record_lock(master_path):
+                with contextlib.redirect_stdout(None):
+                    self.stage_change_check(stage, str(master_path), force=True, config_json=config_json)
+                contents = self._pending_master_db[1]
+                write_record(master_path, contents)
             print(f"Updated Database exported to {master_path}")
             self._pending_master_db = None
             self._mirror_master_to_db(master_path, contents)
@@ -1469,23 +1576,25 @@ class HammerDatabase:
         """
         master_path = Path(filename)
         master_db_contents: Optional[dict]
-        try:
-            text = master_path.read_text()
-            if text.strip() == "":
-                raise ValueError("master database file is empty")
-            loaded = json.loads(text)
-            master_db_contents = loaded if isinstance(loaded, dict) else None
-        except (FileNotFoundError, json.JSONDecodeError, ValueError):
-            master_db_contents = dict()
+        with record_lock(master_path):
+            try:
+                text = master_path.read_text()
+                if text.strip() == "":
+                    raise ValueError("master database file is empty")
+                loaded = json.loads(text)
+                master_db_contents = loaded if isinstance(loaded, dict) else None
+            except (FileNotFoundError, json.JSONDecodeError, ValueError):
+                master_db_contents = dict()
 
-        if reason == "pending":
-            print(f"marking {stage} needs-rerun until this run completes")
-        else:
-            print("setting NeedsToReRun True for " + str(stage))
-            print(f"STAGE FAILED, REQUIRING RERUN")
-        master_db_contents[stage + ".needsToRerun"] = True
-        master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-        master_path.write_text(master_db_contents_str)
+            if reason == "pending":
+                print(f"marking {stage} needs-rerun until this run completes")
+            else:
+                print("setting NeedsToReRun True for " + str(stage))
+                print(f"STAGE FAILED, REQUIRING RERUN")
+            master_db_contents[stage + ".needsToRerun"] = True
+            master_db_contents_str = json.dumps(master_db_contents, cls=HammerJSONEncoder, sort_keys=True, indent=4,
+                                                separators=(',', ': '))
+            write_record(master_path, master_db_contents_str)
         print(f"Updated Database exported to {master_path}")
         self._mirror_master_to_db(master_path, master_db_contents_str)
 
@@ -1498,19 +1607,20 @@ class HammerDatabase:
         :param filename: The record of that block
         """
         master_path = Path(filename)
-        try:
-            contents = json.loads(master_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return
-        marked = [stage]
-        for name in marked:
-            marked += [later.name for later in self.stageGraph.stageDict[name].next if later.name not in marked]
-        if not isinstance(contents, dict) or all(contents.get(name + ".needsToRerun") is True for name in marked):
-            return
-        contents.update({name + ".needsToRerun": True for name in marked})
-        print(f"setting NeedsToReRun True for {stage} and every later stage in {master_path}")
-        contents_str = json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
-        master_path.write_text(contents_str)
+        with record_lock(master_path):
+            try:
+                contents = json.loads(master_path.read_text())
+            except (FileNotFoundError, ValueError):
+                return
+            marked = [stage]
+            for name in marked:
+                marked += [later.name for later in self.stageGraph.stageDict[name].next if later.name not in marked]
+            if not isinstance(contents, dict) or all(contents.get(name + ".needsToRerun") is True for name in marked):
+                return
+            contents.update({name + ".needsToRerun": True for name in marked})
+            print(f"setting NeedsToReRun True for {stage} and every later stage in {master_path}")
+            contents_str = json.dumps(contents, cls=HammerJSONEncoder, sort_keys=True, indent=4, separators=(',', ': '))
+            write_record(master_path, contents_str)
         self._mirror_master_to_db(master_path, contents_str)
 
 def load_config_from_string(contents: str, is_yaml: bool, path: str = "unspecified") -> dict:

@@ -45,24 +45,22 @@ sledgehammer buildfile CONFIG=MyConfig    # the variables you would give make
 sledgehammer par                          # syn, then par
 ```
 
-Two answers are normal the first time:
-
-- `mode set` says `Run buildfile first`: type the `buildfile` line, then `mode set
-  sledgehammer`, then the `buildfile` line again.
-- `par` says `trigger failed`: the server needs up to 5 minutes to find a new
-  design. Wait, and type it again.
+The first time, `mode set` may say `Run buildfile first`. Then type the
+`buildfile` line, `mode set sledgehammer`, and the `buildfile` line again.
 
 Type `source hammer/venv.sh` in every new terminal, from the folder that holds
 `hammer/`. It gives you the `sledgehammer`, `mode` and `studio` commands and asks
-for your passphrase once. Use the `hammer/` of the project you are working in. In
-a Chipyard shell, source Chipyard's `env.sh` first and `venv.sh` last.
+for your passphrase once. Use the `hammer/` of the project you are working in:
+sourcing another one switches the terminal to it. In a Chipyard shell, source
+Chipyard's `env.sh` first and `venv.sh` last.
 
 ## Install
 
-Clone into a folder named `hammer`, next to your `hammer-*-plugin` folders. In
-Chipyard that is `vlsi/hammer`. If the plugins are git submodules, fetch them
-first (`git submodule update --init <plugin>`). Setup installs every plugin next
-to `hammer/`, and it skips an empty folder without telling you.
+Clone into a folder named `hammer`, next to your `hammer-*-plugin` folders if you
+have any: SkyWater 130 and all tools except Calibre need none. In Chipyard that is
+`vlsi/hammer`. If the plugins are git submodules, fetch them first (`git submodule
+update --init <plugin>`). Setup installs every plugin next to `hammer/`, and it
+skips an empty folder without telling you.
 
 There are two ways to install. Both give the same result, and both need `conda`
 or `micromamba` on your PATH to fetch Postgres. An installed Postgres works too,
@@ -102,7 +100,8 @@ database somewhere else: write `SLEDGE_PG_DIR=/scratch/$USER/postgres` in front
 of the setup command. Do the same for each new `hammer/` folder that you set up.
 
 **To update,** stop the server and run `git -C hammer pull`. Then run the same
-setup again and start the server. Your secrets, database and settings stay.
+setup again and start the server. For each design, delete `hammer.d` in its build
+folder and run `buildfile` again. Your secrets, database and settings stay.
 Stages may run once more after an update, because SledgeHammer's own code counts
 as an input.
 
@@ -119,10 +118,11 @@ cp -a hammer-old/.sledgehammer hammer/    # if it exists; do this before setup
 Then open a new terminal and run setup there. After that, source `hammer/venv.sh`
 and run `sledgehammer buildfile` once for each design.
 
-Do not move or rename a project folder afterwards: the install and the results
-contain its path. If you must, delete `hammer/.venv` and the build folders. Then,
-in a new terminal, run setup (with conda, `pip install -e hammer` first) and
-`buildfile` again. The cache brings syn and par back.
+Do not move, rename or copy a project folder afterwards: the install and the build
+folders contain its path, and a copy can go on reading the RTL of the original. If
+you must, delete `hammer/.venv`, the build folders and all else that your Makefile
+generates. Then, in a new terminal, run setup (with conda, `pip install -e hammer`
+first) and `buildfile` again. The cache brings syn and par back.
 
 Do not run `uv sync` by hand in `hammer/`: it removes Airflow. Setup puts it back.
 
@@ -138,10 +138,10 @@ while the server is up.
 - **Start it from a shell where your tools work.** Stages use the server's
   environment (Genus, Innovus, licenses), not the one of the terminal where you
   type `sledgehammer syn`.
-- **To restart it with new settings,** press Ctrl-C and type `exit`, which closes
-  `tmux`. Then start it again from a new terminal. This is needed after a change
-  to your tools' environment, a password or a database, because the old shell
-  keeps the old values.
+- **To restart it with new settings,** such as another password or database, press
+  Ctrl-C, type `source hammer/venv.sh` again, then `sledgehammer`. After a change
+  to your tools' environment, type `exit` instead, which closes `tmux`, and start
+  it from a new terminal: the old shell keeps the old values.
 - **Run one server at a time.** All your `hammer/` folders share one local
   database.
 - **After a reboot,** start it again. It starts your local Postgres too.
@@ -166,7 +166,9 @@ and shows the log of a stage while it is still running.
 
 ### Set it up once
 
-Go to the folder with your project's Makefile. Results go to another folder, the
+Go to the folder with your project's Makefile. If you have no project yet, try
+`hammer/e2e`: it has small SkyWater 130 designs, one with an SRAM, and its
+[README](e2e/README.md) explains the variables. Results go to another folder, the
 build folder, for example `build/gcd`. Make calls it `OBJ_DIR`.
 
 `mode set sledgehammer` changes one line in your project config,
@@ -175,16 +177,23 @@ because SledgeHammer has no record of them. `mode set hammer` changes the line
 back: `make syn`, `make par`, no server, no cache. `mode` alone tells you which
 one it is now.
 
+In sledgehammer mode, do not type `make par` and the like. Make sees no edited
+hook, SDC or library, does not use the cache, and does not notice a run of the
+server in the same build folder.
+
 `sledgehammer buildfile` runs `make buildfile` and registers your design with
-the server. Messages call a registered design a DAG. Give it the same variables
-you would give make. Run it again when:
+the server. Messages and the web page call a registered design a DAG, and name it
+after the path of its build folder. Give `buildfile` the same variables you would
+give make. Run it again when:
 
 - your Makefile generates the RTL, as in Chipyard after a Chisel change
 - you add, remove or rename a config file, or change the module hierarchy. Delete
   `hammer.d` in the build folder first, or make sees nothing new.
 
 Changing a value in a config, or editing RTL that is already listed, needs no
-`buildfile`.
+`buildfile`. SRAMs are the exception: after a change to their list, or to the
+folder of their macros, delete `sram_generator-output.json` in the build folder
+and run `buildfile`. Until then every stage keeps the old SRAMs.
 
 ### Run stages
 
@@ -200,6 +209,11 @@ The stages are `sim-rtl`, `power-rtl`, `syn`, `sim-syn`, `timing-syn`,
 
 A stage brings in the stages before it. `sledgehammer drc` checks syn and par
 first, and runs them if something they depend on changed. That can take hours.
+`power-par` also runs `sim-par`, so it needs your testbench.
+
+The server reads only the config files that `buildfile` reads. If your Makefile
+adds others for a simulation or a power stage, as `hammer/e2e` does, list them in
+`vlsi.core.stage_configs` ([Settings](#settings)).
 
 The command prints the state of each stage until the run ends. Ctrl-C only stops
 watching: the run goes on. Use these to look at a run or to end it:
@@ -210,8 +224,9 @@ sledgehammer runs             # recent runs
 sledgehammer cancel           # stop the run in this build folder
 ```
 
-If you are outside the project folder, or it has several designs, add `-t
-<design>` to a stage command. The design's name is the name of its build folder.
+If you are outside the project folder, or it has several designs, add `-t <build
+folder>` to a stage command. The end of the path is enough: `-t gcd`, or `-t
+build-sky130/gcd` if you also have a `build-asap7/gcd`.
 
 In a hierarchical design, name one block with `sledgehammer par-<module>`.
 Without a module, the stage runs for every block.
@@ -220,6 +235,13 @@ Without a module, the stage runs for every block.
 
 Results are in the build folder: `syn-rundir`, `par-rundir`, `drc-rundir` and so
 on. In a hierarchical design they are `syn-<module>`, `par-<module>` and so on.
+
+**A stage that succeeded is not yet a clean chip: read its report.** `drc` also
+succeeds when the layout breaks rules, and a simulation when your test bench only
+prints that a test failed. `lvs` fails on a mismatch with Calibre and Pegasus, but
+not with ICV and Netgen. Without `vlsi.core.drc_tool` or `vlsi.core.lvs_tool` in
+your config, that stage checks nothing and succeeds.
+
 When a stage fails, `sledgehammer status` shows which one. The reason is in one of
 two places:
 
@@ -237,15 +259,15 @@ sledgehammer buildfile CONFIG=MyConfig OBJ_DIR=$PWD/build/try2
 sledgehammer syn -t try2
 ```
 
-Build folders need different names. Two with the same name, such as
-`build-sky130/gcd` and `build-asap7/gcd`, count as one design, and the last
-`buildfile` wins.
+The `studio` commands [share designs and clean the cache](#work-with-others). They
+know a design only by the name of its build folder, without the rest of the path.
+To them, `build-sky130/gcd` and `build-asap7/gcd` are one design.
 
 ## What runs again
 
 syn, par, drc and lvs run only when something they depend on changed. In a
-hierarchical design, drc and lvs run every time you ask for them, and syn and par
-of an unchanged block come from the cache.
+hierarchical design this holds for each block, and when syn or par of a block runs
+again, every block above it runs again from syn.
 
 | You change | These run again |
 |---|---|
@@ -255,8 +277,9 @@ of an unchanged block come from the cache.
 | a `par.*` setting | par and everything after it |
 | a `drc.*` or `lvs.*` setting, or a rule deck | only that check |
 | a hook | the stage it belongs to, and everything after it. If you only add or remove its line in the hook list and keep its function: every stage |
-| `vlsi.*` or `technology.*` settings | every stage |
-| a library, LEF, SRAM or SDC file | every stage |
+| `vlsi.*` or `technology.*` settings, except `vlsi.submit.*` and `vlsi.error_scan.*` | every stage |
+| a library, LEF, SRAM or SDC file | every stage. The SPICE netlist of a library: only lvs |
+| a file or an environment variable that a script, a hook or a rule deck reads | the stages that read it, and everything after them |
 
 The clock, the placement constraints and the choice of tools are `vlsi.*`
 settings, so they run synthesis again too. Simulation, power, timing, formal and
@@ -265,17 +288,19 @@ pcb always run when you ask for them.
 **The cache.** When syn or par has to run, SledgeHammer first looks for a result
 with the same inputs, from any earlier run by anyone who uses the same cache
 database. If there is one, it restores the whole run folder and does not start
-the tool. So undoing an edit brings the old result straight back. drc and lvs
-are not cached.
+the tool. So undoing an edit usually brings the old result straight back. drc and
+lvs are not cached.
 
 The stage's log says what happened:
 
 | Log | Meaning |
 |---|---|
-| `Database unchanged, can skip syn` | nothing changed, so it was skipped |
+| `Database unchanged, can skip syn` | no setting changed, so it was skipped, unless a later line ends with `; running syn.` |
+| `; running syn.` | the line says why it runs all the same, for example because a file that a script reads was edited |
 | `PD cache HIT for synthesis` | restored from the cache |
 | `PD cache MISS for synthesis` | not in the cache, so the tool runs |
-| `DEBUG DEPENDENCY CHECK` | names what changed. `fingerprint` in a name means files, hooks or code; `NEEDS TO RERUN` means an earlier stage ran again or this one failed |
+| `DEBUG DEPENDENCY CHECK` | names what changed. `fingerprint` in a name means files, hooks, code or environment variables; `NEEDS TO RERUN` means an earlier stage ran again or this one failed |
+| `so syn is not recorded as done` | the tool ended with an error code or left an old result, or an input was edited while it ran. The next call runs it again |
 
 ### Run it anyway
 
@@ -292,37 +317,47 @@ brings syn and par back. Use `--forceall`.
 If Genus or Innovus fails or is stopped, type the same command again. It
 continues from the last step that was saved. Two exceptions:
 
-- The command had `--force` or `--forceall`, which delete the saved steps. Write
+- The command had `--force` or `--forceall`, which start from the first step. Write
   `--local` instead: it continues, and takes nothing from the cache.
-- The command had `--from_step`. Leave it out.
+- The command had `--from_step`. Leave it out, unless you changed something first
+  (see below).
 
-**This works only if nothing changed.** If you change a setting or the RTL first
-and then run the stage as usual, the saved steps are deleted and it starts over.
-After a change to a `par.*` setting or a hook you can keep them. Name the step to
-continue from, in the first run after your change:
+If a run that continued fails before it saves another step, the next one starts
+from the first step.
+
+**This works only if nothing changed.** If you change a setting, a hook or the RTL
+first and then run the stage as usual, it starts from the first step. After a
+change to a `par.*` setting or a hook you can still continue from a saved step.
+Name it, and after another crash name the last one that was saved:
 
 ```bash
 sledgehammer par --from_step clock_tree
 ```
 
 The steps you can name are the `pre_<step>` entries in `par-rundir` or
-`syn-rundir`. Everything before that step keeps its old result, so **a change to
-the RTL does not reach the layout this way**. For your final run, use `--force`.
+`syn-rundir`. Look at their dates: those of older runs are still there. Everything
+before that step keeps its old result, so **a change to the RTL does not reach the
+layout this way**, and the stage still counts as done. For your final run, use
+`--forceall`.
 
-To stop early on purpose, use `--to_step <step>`. The stage then shows as failed,
-because it is not finished. Run it again without the flag to go on.
+To stop early on purpose, use `--to_step <step>`. It starts from the first step
+unless you add `--from_step`. The stage then shows as failed, because it is not
+finished. Run it again without these options to go on. If you changed something
+first, go on with `--from_step` alone.
 
 ### Three things to watch
 
 - A result from the cache replaces the whole `syn-rundir` or `par-rundir`. Do
-  not keep your own notes or scripts in there.
-- A file that is only read from inside another file, such as a Tcl script that
-  your SDC sources, is not watched. After you edit one, use `--forceall`.
+  not keep your own notes, scripts or databases in there.
+- Three kinds of files are not watched: a GDS or other binary file that only a Tcl
+  script names, a file whose name a script or hook works out while it runs (for
+  example with `glob -directory`), and a file that a program started by a hook
+  opens by itself. After you change one, use `--forceall`.
 - A stage can succeed and still have tool errors. Genus and Innovus often print
   `ERROR` and exit normally. The log then says `Error scan: par succeeded but its
   tool log has 12 ERROR line(s)`. To make a certain error fail the stage, list
-  its code in `vlsi.error_scan.fail_on`. After such a failure, run the stage with
-  `--force`.
+  its code in `vlsi.error_scan.fail_on`. A finished stage is not checked again, so
+  run it with `--force` then, and also after such a failure.
 
 ## Work with others
 
@@ -348,7 +383,7 @@ CREATE DATABASE sledgehammer_studio OWNER <owner>;
 
 ```bash
 sledgehammer postgres cache   # host, port (often 5432), your name, your password
-# Now open a new terminal and source hammer/venv.sh there
+source hammer/venv.sh         # again, to load the new password
 studio init                   # creates the tables; run it again after an update
 studio grant <teammate>       # one for each person
 ```
@@ -357,7 +392,7 @@ studio grant <teammate>       # one for each person
 
 ```bash
 sledgehammer postgres cache   # the same host and port, your own name and password
-# Now open a new terminal and source hammer/venv.sh there
+source hammer/venv.sh         # again, to load the new password
 studio blob-list              # lists what the team has cached
 ```
 
@@ -367,7 +402,8 @@ Everybody then [restarts the server](#the-server). If you have more than one
 
 Two people get each other's results when their design, settings, plugins and
 SledgeHammer version are the same, and they use the same PDK files at the same
-path. A second copy of the PDK counts as a different one.
+path. A second copy of the PDK counts as a different one. So does a second copy of
+your SDC, library or Tcl files, if they lie outside the folder with the Makefile.
 
 ### Give someone your design
 
@@ -378,14 +414,21 @@ studio share ChipTop bob      # alice, once. ChipTop is the build folder's name
 
 studio pull alice ChipTop     # bob: gets the files in ./ChipTop-from-alice
 cd ChipTop-from-alice
-sledgehammer syn par          # bob, 5 minutes later: restores alice's results
+sledgehammer syn par          # bob: restores alice's results
 ```
+
+Only files in the folder with the Makefile are copied. RTL or scripts outside it,
+such as `../src/top.v`, do not reach bob.
 
 Alice's later runs update the shared copy. To get them, bob types `cd ..` and then
 the same `studio pull` line again.
 **Pulling again overwrites bob's edits to the files that came from alice.** A pull
 also runs alice's Python driver script on bob's machine, so pull only from people
 you trust. `studio unshare ChipTop bob` ends it.
+
+If alice has two build folders called `ChipTop`, `studio share` also needs
+`--obj-dir <build folder>`. Only one of the two can be shared at a time: the
+second takes the place of the first.
 
 ### Keep the cache small
 
@@ -435,9 +478,10 @@ sledgehammer postgres configure    # both: another Postgres
 sledgehammer postgres cache        # only the cache: another Postgres
 ```
 
-After a switch, [restart the server](#the-server) from a new terminal. A switch
-copies nothing: old runs and results stay in the old Postgres. It counts for this
-`hammer/` folder only, so do the same in your others.
+After a switch, type `source hammer/venv.sh` again in every open terminal and
+[restart the server](#the-server). A switch copies nothing: old runs and results
+stay in the old Postgres. It counts for this `hammer/` folder only, so do the same
+in your others.
 
 There are two folders named `.sledgehammer`, and you need both:
 
@@ -458,15 +502,19 @@ new one:
 ```bash
 cd hammer
 mv .sledgehammer/airflow-secrets.env.gpg .sledgehammer/airflow-secrets.env.gpg.old
+source venv.sh
 sledgehammer postgres use local    # or, if you use another one: postgres configure
 sledgehammer postgres cache        # only if you use a team cache
 ```
 
+Then source `venv.sh` again in every open terminal and restart the server.
+
 ### Change a password or the passphrase
 
 Leave the password of your local Postgres as setup made it. For a new password on
-another Postgres, change it there first (`\password` in `psql`). Then do this for
-each of your `hammer/` folders, after you source its `venv.sh`:
+another Postgres, change it there first (`\password` in `psql`). Then, for each
+of your `hammer/` folders, source its `venv.sh`, use these commands, and source it
+again after each one:
 
 - For a team cache, run `sledgehammer postgres cache`, press Enter for every field
   and type the new password.
@@ -490,8 +538,8 @@ shred -u "$f"
 The passphrase you type in the second `gpg` step is the new one. If `mv` says
 `cannot stat`, the old one was wrong and nothing has changed: start again.
 
-At the end, [restart the server](#the-server), unless you changed only the
-passphrase.
+At the end, source `venv.sh` again in every open terminal. If you changed more
+than the passphrase, [restart the server](#the-server) too.
 
 ### Merging back into the shared database
 
@@ -509,8 +557,8 @@ In your project config:
 
 | Key | What it does |
 |---|---|
-| `vlsi.core.max_threads` | threads for Innovus, Pegasus and others. The default is 1. Set it to the number of cores you may use. |
-| `vlsi.core.stage_configs.sim_rtl: ["sim-rtl.yml"]` | config files that only this stage reads. Works for every stage except `pcb`; write `_` instead of `-`. Afterwards delete `hammer.d` in the build folder and run `buildfile`. |
+| `vlsi.core.max_threads` | threads for Innovus, Pegasus and others. The default is 1. Set it to the number of cores you may use. Another number runs every stage again. |
+| `vlsi.core.stage_configs.sim_rtl: ["sim-rtl.yml"]` | config files for one stage. The stages after it get their keys too. Works for every stage except `pcb`; write `_` instead of `-`. Put only keys in them that no other config sets: except in sim-rtl and syn, the other config wins. Afterwards delete `hammer.d` in the build folder and run `buildfile`. |
 | `vlsi.error_scan.fail_on` | tool error codes that make a stage fail |
 | `vlsi.submit.command`, `vlsi.submit.settings` | run the tools through Slurm or LSF. See [defaults.yml](hammer/config/defaults.yml). |
 | `sim.tests.suites` | test programs for a simulator compiled by VCS. Also set `sim.inputs.execute_sim: false`. Run them with `sledgehammer sim-rtl --tests <suite>:all`. See [defaults.yml](hammer/config/defaults.yml). |
@@ -524,7 +572,8 @@ Restart the server afterwards.
 | `SLEDGE_PORT` | the web page's port. The default is 8081. |
 | `AIRFLOW__CORE__PARALLELISM` | how many stages run at once |
 
-To run without the cache, start the server with `HAMMER_PD_CACHE=0 sledgehammer`.
+To run without the cache, start the server with `HAMMER_PD_CACHE=0 sledgehammer`,
+and do not set `vlsi.pd_cache.enabled` to `true` in a config.
 
 Every command is in `sledgehammer --help`, `sledgehammer run --help` and `studio
 --help`. The other config keys are in [defaults.yml](hammer/config/defaults.yml).
@@ -538,18 +587,18 @@ postgres show`.
 |---|---|
 | `sledgehammer: command not found`, or the same for `studio` or `mode` | `source hammer/venv.sh` |
 | `sledgehammer: cd into a hammer checkout first` | A shell function from an old install is in the way. Type `unset -f sledgehammer`, then your command again. Setup removes the function from `~/.bashrc`. |
-| `[sledgehammer] trigger failed` | Check that the server is running. It needs up to 5 minutes to find a new design, so wait and try again. If it stays, `sledgehammer dags list-import-errors` says why. |
+| `[sledgehammer] trigger failed` | The lines around it say why. If the server is not running, start it with `sledgehammer`, then type the stage again. |
 | `no Airflow scheduler has been alive for over a minute` | The server is not running. Start it with `sledgehammer`. |
-| `could not work out obj_dir`, or `no DAG registered` | You are not in the project's folder, or the design is new. Run `sledgehammer buildfile` there, or add `-t <design>`. |
+| `could not work out obj_dir`, or `no DAG registered` | You are not in the project's folder, or the design is new to this `hammer/` folder. Run `sledgehammer buildfile` there, or add `-t <build folder>`. |
 | `make generated no DAG` | If your design is listed below the message, make saw nothing new. If you did change the list of config files or the modules, delete `hammer.d` in the build folder and run `buildfile` again. If no design is listed, type `mode set sledgehammer` and run `buildfile` again. |
 | `run already in progress in <folder>` | Wait for the other run, or type `sledgehammer cancel`. Do not delete the lock file. |
 | The run stopped after your connection dropped | Start the server again, this time in `tmux`, and type the stage again. If that says `run already in progress`, type `sledgehammer cancel` first. |
-| `studio: database unavailable` | `sledgehammer postgres show` says which database and why. If there is no password, `source hammer/venv.sh`. If the password is wrong after a switch, open a new terminal. |
+| `studio: database unavailable` | `sledgehammer postgres show` says which database and why. If the password is missing, or wrong after a switch, type `source hammer/venv.sh` again. |
 | `port 8081 is already in use` | Your other server is still running: stop it with Ctrl-C. If someone else uses the port, put `SLEDGE_PORT=8082` in `hammer/.sledgehammer/launch.env`. |
 | `another scheduler is already heartbeating` | Your other server is still running. Stop it with Ctrl-C in its terminal. |
 | A stage finished in seconds | It was skipped or restored. To run the tool anyway, add `--force`. |
-| A stage ran and you did not expect it | Search its log for `DEBUG DEPENDENCY CHECK`. |
-| Everything ran again after you copied or touched the PDK | Files outside your project are compared by path, size and date. If you copied them, point back to the originals. If you touched them, let it run once. |
+| A stage ran and you did not expect it | Search its log for `DEBUG DEPENDENCY CHECK` or `; running`, and the log of the run before for `not recorded as done`. |
+| Everything ran again after you copied or touched the PDK | Files outside the folder with your Makefile are compared by path, size and date. If you copied them, point back to the originals. If you touched them, let it run once. |
 | `Check your gdspy v1.4 installation` (ASAP7) | After each `uv_setup.sh`: `uv pip install --python hammer/.venv/bin/python 'gdstk>=0.9,<0.10'`. After `sledgehammer setup`, once: `hammer/.venv/bin/python -m pip install 'gdstk>=0.9,<0.10'`. |
-| `sledgehammer` behaves like another version | The last line of `sledgehammer --help` says which folder it runs from. Open a new terminal, go to your project and source its own `hammer/venv.sh`. |
+| `sledgehammer` behaves like another version | The last line of `sledgehammer --help` says which folder it runs from. Go to your project and source its own `hammer/venv.sh`. |
 | The disk is full | Delete old build folders and old folders in `hammer/logs/`. Then [prune the cache](#keep-the-cache-small), so that new results reuse its space. |

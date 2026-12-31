@@ -180,6 +180,7 @@ def innovus_writes(rundir: Path, step: str, lib: Path, t: float) -> None:
     (lef / "dotdot.lef").symlink_to(f"{obj}/syn-rundir/../tech-sky130-cache/sky130_scl_9T.tlef")
     (mmmc / "riscv_top.mapped.sdc").symlink_to(obj / "syn-rundir" / "riscv_top.mapped.sdc")
     (mmmc / "clock.sdc").symlink_to(rundir / "clock_constraints_fragment.sdc")
+    os.utime(ck / "riscv_top.enc.dat", (t, t))
     os.utime(ck, (t, t))
     with open(rundir / "innovus.log", "a") as f:
         f.write(f"Writing Binary DB to pre_{step}/ in single-threaded mode...\n")

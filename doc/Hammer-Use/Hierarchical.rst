@@ -49,7 +49,7 @@ Flow Management and Actions
 
 Based on the structure in ``vlsi.inputs.hierarchical.manual_modules``, Hammer constructs a hierarchical flow graph of dependencies. In this particular example, synthesis and place-and-route of ``ModuleAA`` will happen first. Synthesis of ``ModuleA`` will then depend on the place-and-route output of ``ModuleAA``, and so forth.
 
-These are enumerated in the auto-generated Makefile, ``hammer.d``, which is placed in the directory pointed to by the ``--obj_dir`` command line flag when the ``buildfile`` action is run. This action must be run BEFORE executing your flow. If you adjust the hierarchy, you must re-run this action.
+These are enumerated in the auto-generated Makefile, ``hammer.d``, which is placed in the directory pointed to by the ``--obj_dir`` command line flag when the ``build`` action is run. This action must be run BEFORE executing your flow. If you adjust the hierarchy, you must re-run this action.
 
 To perform a flow action (syn, par, etc.) for a module using the auto-generated Makefile, the name of the action is appended with the module name. For example, the generated Make target for synthesis of ``ModuleA`` is ``syn-ModuleA``. A graphical example of the auto-generated dependency graph with ``RocketTile`` under a ``ChipTop`` is shown below:
 
@@ -77,7 +77,7 @@ In a bottom-up hierarchical flow, is is important to remember that submodules do
 
 * Custom SDC constraints that originate from a higher level (e.g. false paths from async inputs) need to be specified in submodules as well.
 
-* Custom CPFs will need to be written if differently-named power nets need to globally connected between submodules. Similarly, hierarchical flow with custom CPFs can also be used to fake a multi-power domain topology until Hammer properly supports this feature.
+* If the power pins of a submodule have other names than the nets of its parent, list these names under ``pins`` of the net in the parent's ``vlsi.inputs.supplies``. With a CPF of your own, connect them there. Hierarchical flow with custom CPFs can also be used to fake a multi-power domain topology until Hammer properly supports this feature.
 
 Special Notes & Limitations
 ---------------------------
@@ -91,3 +91,5 @@ Special Notes & Limitations
     * The pin placement API does not match the placement of pins that may face each other in two adjacent submodule instances. You will need to either manually place the pins yourself or ensure a sufficient routing channel between the instances at the parent level.
 
 #. Hammer does not support running separate decks for submodule DRC and LVS. Technology plugins may need to be written with Makefiles and/or technology-specific options that will implement different checks for submodules vs. the  top level.
+
+#. Voltus writes no power report for the top of a hierarchical design.

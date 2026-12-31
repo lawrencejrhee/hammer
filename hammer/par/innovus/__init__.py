@@ -13,6 +13,7 @@ import re
 from hammer.utils import get_or_else, optional_map
 from hammer.vlsi import HammerTool, HammerPlaceAndRouteTool, HammerToolStep, HammerToolHookAction, \
     PlacementConstraintType, HierarchicalMode, ILMStruct, ObstructionType, Margins, Supply, PlacementConstraint, MMMCCornerType
+from hammer.vlsi.constraints import PinAssignment
 from hammer.vlsi.units import CapacitanceValue
 from hammer.logging import HammerVLSILogging
 import hammer.tech as hammer_tech
@@ -750,6 +751,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         outputs["par.outputs.sdf_file"] = self.output_sdf_path
         outputs["par.outputs.def_file"] = self.output_def_path
         outputs["par.outputs.spefs"] = self.output_spef_paths
+        written = all(os.path.isfile(path) for path in self.output_sdc_paths)
+        outputs["par.outputs.post_par_sdcs"] = self.output_sdc_paths if written else None
         return outputs
 
     def fill_outputs(self) -> bool:
@@ -768,11 +771,12 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             shutil.copyfile(postRoute_v_gz, postRoute_ilm_v_gz)
 
             # Write output_ilms.
+            ilm_lef = os.path.join(self.run_dir, "{top}ILM.lef".format(top=self.top_module))
             self.output_ilms = [
                 ILMStruct(dir=self.ilm_dir_name, data_dir=ilm_data_dir, module=self.top_module,
-                          lef=os.path.join(self.run_dir, "{top}ILM.lef".format(top=self.top_module)),
+                          lef=ilm_lef,
                           gds=self.output_gds_filename,
-                          netlist=self.output_netlist_filename,
+                          netlist=self.write_ilm_netlist(ilm_lef),
                           sim_netlist=self.output_sim_netlist_filename,
                           sdcs=self.output_ilm_sdcs)
             ]
@@ -782,7 +786,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         # Check that the regs paths were written properly if the write_regs step was run
         self.output_seq_cells = self.all_cells_path
         self.output_all_regs = self.all_regs_path
-        if self.ran_write_regs:
+        if self.ran_write_regs or self.reg_paths_as_printed(self.all_regs_path):
             if not os.path.isfile(self.all_cells_path):
                 raise ValueError("Output find_regs_cells.json %s not found" % (self.all_cells_path))
 
@@ -822,6 +826,44 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.logger.info("Did not run write_design")
 
         return True
+
+    def write_ilm_netlist(self, lef: str) -> str:
+        """Write the netlist that LVS of the parent reads, with the power pins in this block's LEF as ports."""
+        pins = []  # type: List[str]
+        if os.path.isfile(lef) and os.path.isfile(self.output_netlist_filename):
+            with open(lef, errors="surrogateescape") as f:
+                name = ""
+                for words in map(str.split, f):
+                    if words[:1] == ["PIN"]:
+                        name = words[1]
+                    elif words[:2] in (["USE", "POWER"], ["USE", "GROUND"]):
+                        pins.append(name)
+        if not pins:
+            return self.output_netlist_filename
+        ilm_netlist = os.path.join(self.run_dir, f"{self.top_module}ILM.lvs.v")
+        start = re.compile(rf"\s*module\s+{re.escape(self.top_module)}(?![\w$])")
+        with open(self.output_netlist_filename, errors="surrogateescape") as source, \
+                open(ilm_netlist, "w", errors="surrogateescape") as f:
+            header = ""
+            for line in source:
+                if not header and not start.match(line):
+                    f.write(line)
+                    continue
+                header += line
+                if ";" in line:
+                    break
+            ports = re.search(r"\((.*?)\)\s*;", header, re.S)
+            if ports:
+                old = ports.group(1).replace(",", " ").split()
+                new = [pin for pin in pins if pin not in old]
+                f.write(header[:ports.end(1)])
+                f.write("".join(f"{',' if old or i else ''}\n\t{pin}" for i, pin in enumerate(new)))
+                f.write(header[ports.end(1):ports.end()] + "".join(f"\n   inout {pin};" for pin in new))
+                f.write(header[ports.end():])
+            else:
+                f.write(header)
+            shutil.copyfileobj(source, f)
+        return ilm_netlist
 
     @property
     def output_gds_filename(self) -> str:
@@ -863,6 +905,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             return list(map(lambda c: os.path.join(self.run_dir, "{top}.{corner}.par.spef".format(top=self.top_module, corner=c.name)), corners))
         else:
             return [os.path.join(self.run_dir, "{top}.par.spef".format(top=self.top_module))]
+
+    @property
+    def output_sdc_paths(self) -> List[str]:
+        return [os.path.join(self.run_dir, f"{self.top_module}.{view}.par.sdc") for view in self.get_analysis_views()]
 
     @property
     def output_ilm_sdcs(self) -> List[str]:
@@ -1021,7 +1067,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         is available; the version still has to be 25.1 or newer, since older
         Innovus has no Python API.
         """
-        if not self.get_setting("par.innovus.use_python", nullvalue=False):
+        try:
+            if not self.get_setting("par.innovus.use_python", nullvalue=False):
+                return False
+        except KeyError:  # A plugin derived from this one can ship defaults without this key.
             return False
         return self.version() >= self.version_number("251")
 
@@ -1183,8 +1232,8 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.py_append(f"# Write child module instance paths")
             self.py_append(f"_child_modules = {{}}")
             for cell in child_modules:
-                self.py_append(f"_inst_paths = get_db(get_db('modules', _if='.name=={cell}'), '.hinsts.name')")
-                self.py_append(f"_child_modules['{cell}'] = _inst_paths if isinstance(_inst_paths, list) else _inst_paths.split()")
+                self.py_append(f"_child_modules[{cell!r}] = "
+                               f"list(db().hinsts().filter(lambda h: h.module.name == {cell!r}).name)")
             self.py_append(f"with open({repr(child_modules_path)}, 'w') as _f:")
             self.py_append(f"    import json; json.dump(_child_modules, _f, indent=2)")
             self.py_append("")
@@ -1273,6 +1322,36 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             pass
         return True
 
+    def pin_keepouts_tcl(self, pin_assignments: List[PinAssignment]) -> str:
+        """ Commands that block the tracks beside power straps where a pin would leave no room for a via. """
+        output = []  # type: List[str]
+        for layer in sorted({layer for pin in pin_assignments if pin.location is None for layer in pin.layers or []}):
+            try:
+                space = float(self.get_setting_suffix("par.innovus.pin_strap_space", layer))
+            except KeyError:
+                # A plugin that is derived from this one may have defaults of its own.
+                space = 0.0
+            if space > 0:
+                output.append(f"""
+foreach strap [get_db [get_db nets -if {{.is_power || .is_ground}}] .special_wires -if {{.layer.name == {layer}}}] {{
+    lassign [lindex [get_db $strap .rect] 0] x0 y0 x1 y1
+    set box [list [expr {{$x0 - {space}}}] [expr {{$y0 - {space}}}] [expr {{$x1 + {space}}}] [expr {{$y1 + {space}}}]]
+    create_route_blockage -name hammer_pin_keepout -layers {layer} -spacing 0 -rects $box
+}}""")
+        return "".join(output).lstrip()
+
+    def other_pins_tcl(self, pins: str, placed: List[PinAssignment]) -> str:
+        """ Commands that set hammer_pins to the ports that pins names, without those that are placed already. """
+        def names(text: str) -> str:
+            word = text if re.fullmatch(r"[\w*?]+|\{.*\}", text) else "{" + text + "}"
+            return f"[get_db [get_db ports {word}] .base_name]"
+
+        return f"""set hammer_placed [concat {' '.join(names(pin.pins) for pin in placed)}]
+set hammer_pins {{}}
+foreach name {names(pins)} {{
+    if {{$name ni $hammer_placed}} {{lappend hammer_pins $name}}
+}}"""
+
     def place_pins(self) -> bool:
         fp_consts = self.get_placement_constraints()
         topconst = None  # type: Optional[PlacementConstraint]
@@ -1304,8 +1383,24 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             self.append(f"set_db assign_pins_promoted_macro_top_layer {self.get_stackup().get_metal_by_index(-1).name}")
             self.append('set all_ppins ""')
 
+        keepouts = self.pin_keepouts_tcl(pin_assignments)
+        # A keepout would move a pin that has an exact location, so these pins come first.
+        exact = [pin for pin in pin_assignments if keepouts and pin.location is not None]
+        others = [pin for pin in pin_assignments if not keepouts or pin.location is None]
+
         promoted_pins = []  # type: List[str]
-        for pin in pin_assignments:
+        for index, pin in enumerate(exact + others):
+            # An entry such as "*" also names the pins that have an exact location.
+            names_placed_pins = bool(exact) and pin.location is None and not pin.preplaced
+            if keepouts and index == len(exact):
+                if exact:
+                    # Innovus takes no notice of blockages that are made in the middle of a batch.
+                    for batch in (False, True):
+                        if self.use_python:
+                            self.py_append(f"db().assign_pins_edit_in_batch = {batch}")
+                        else:
+                            self.verbose_append(f"set_db assign_pins_edit_in_batch {str(batch).lower()}")
+                self.py_append(f"tcl.eval({keepouts!r})") if self.use_python else self.append(keepouts)
             if pin.preplaced:
                 if self.use_python:
                     self.py_append(f"_ppins = db().nets('{pin.pins}').driver_pins or db().nets('{pin.pins}').load_pins")
@@ -1369,7 +1464,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 cmd = [
                     "edit_pin",
                     "-fixed_pin",
-                    "-pin", pin.pins,
+                    "-pin", "$hammer_pins" if names_placed_pins else pin.pins,
                     "-hinst", self.top_module,
                     pattern_arg,
                     layers_arg,
@@ -1384,7 +1479,7 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 if self.use_python:
                     py_kwargs = {}
                     py_kwargs['fixed_pin'] = 'True'
-                    py_kwargs['pin'] = repr(pin.pins)
+                    py_kwargs['pin'] = "_pins" if names_placed_pins else repr(pin.pins)
                     py_kwargs['hinst'] = repr(self.top_module)
                     if cadence_side:
                         py_kwargs['side'] = repr(cadence_side)
@@ -1410,7 +1505,15 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                     if pin.depth is not None:
                         py_kwargs['pin_depth'] = pin.depth
                     kw_str = ', '.join(f"{k}={v}" for k, v in py_kwargs.items())
-                    self.py_append(f"edit_pin({kw_str})")
+                    if names_placed_pins:
+                        script = self.other_pins_tcl(pin.pins, exact) + "\njoin $hammer_pins"
+                        self.py_append(f"_pins = tcl.eval({script!r}).split()")
+                        self.py_append(f"if _pins: edit_pin({kw_str})")
+                    else:
+                        self.py_append(f"edit_pin({kw_str})")
+                elif names_placed_pins:
+                    self.append(self.other_pins_tcl(pin.pins, exact))
+                    self.append(f"if {{[llength $hammer_pins] > 0}} {{{' '.join(cmd)}}}")
                 else:
                     self.verbose_append(" ".join(cmd))
 
@@ -1420,6 +1523,9 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         else:
             self.verbose_append("if {[llength $all_ppins] ne 0} {assign_io_pins -move_fixed_pin -pins [get_db $all_ppins .net.name]}")
             self.verbose_append("set_db assign_pins_edit_in_batch false")
+        if keepouts:
+            remove = "delete_route_blockages -name hammer_pin_keepout"
+            self.py_append(f"tcl.eval({remove!r})") if self.use_python else self.append(remove)
         return True
 
     def power_straps(self) -> bool:
@@ -1622,6 +1728,13 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             else:
                 self.append("set_db add_fillers_cells \"{FILLER}\"".format(FILLER=" ".join(fill_cells)))
                 self.verbose_append("add_fillers")
+            if len(decaps) > 0 and len(self.get_decap_constraints()) == 0:
+                # Optimization after routing makes room by taking out, and later putting back, the cells named here.
+                every_cell = " ".join([str(c) for c in decaps[0].name] + fill_cells)
+                if self.use_python:
+                    self.py_append(f"db().add_fillers_cells = {every_cell!r}")
+                else:
+                    self.append(f'set_db add_fillers_cells "{every_cell}"')
         return True
 
 
@@ -1909,6 +2022,10 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         return True
 
     def write_spefs(self) -> bool:
+        # The blocks have parasitics of their own in their ILMs, which Tempus reads after these.
+        hierarchical = self.hierarchical_mode.is_nonleaf_hierarchical()
+        if hierarchical:
+            self.verbose_append("unflatten_ilm")
         if self.use_python:
             self.py_append("db().extract_rc_coupled = True")
             self.py_append("extract_rc()")
@@ -1939,6 +2056,18 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                 self.py_append(f"write_parasitics(spef_file={spef_path!r})")
             else:
                 self.verbose_append(f"write_parasitics -spef_file {spef_path}")
+        if hierarchical:
+            self.verbose_append("flatten_ilm")
+        return True
+
+    def write_sdcs(self) -> bool:
+        """Write the constraints of each view with the clock tree as it was built."""
+        for view, path in zip(self.get_analysis_views(), self.output_sdc_paths):
+            command = f"write_sdc -view {view} {path}"
+            if self.use_python:
+                self.py_append(f"tcl.eval({command!r})")
+            else:
+                self.verbose_append(command)
         return True
 
 
@@ -2026,6 +2155,9 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
 
         # Write SPEF
         self.write_spefs()
+
+        # Write SDC
+        self.write_sdcs()
 
         # Make sure that generated-scripts exists.
         os.makedirs(self.generated_scripts_dir, exist_ok=True)
@@ -2132,11 +2264,19 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
         # Create open_chip script pointing to latest (symlinked to post_<last ran step>).
         # open_chip.tcl is always plain TCL — never route through self.output/self.append
         # as it will get Python-converted when use_python=True.
-        open_chip_tcl_lines = [
-            "set_db design_process_node {}".format(self.get_setting("vlsi.core.node")),
-            "set_multi_cpu_usage -local_cpu {}".format(self.get_setting("vlsi.core.max_threads")),
-            "read_db latest",
-        ]
+        if self.use_python:
+            open_chip_tcl_lines = [
+                "set_db design_process_node {}".format(self.get_setting("vlsi.core.node")),
+                "set_multi_cpu_usage -local_cpu {}".format(self.get_setting("vlsi.core.max_threads")),
+            ]
+        else:
+            # The persistent hooks apply to the opened chip too.
+            script = list(self.output)
+            self.output.clear()
+            assert super().do_pre_steps(self.first_step)
+            open_chip_tcl_lines = list(self.output)
+            self.output[:] = script
+        open_chip_tcl_lines.append("read_db latest")
         if self.ran_write_design:
             # Because implementation is done, enable report_timing -early/late and SDF writing
             # without recalculating timing graph for each analysis view
@@ -2231,6 +2371,19 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
             f"die_size=[{width}, {height}, {left}, {bottom}, {right}, {top}])"
         )
 
+    @staticmethod
+    def macro_blockage_layers_tcl(inst: str, layers: List[str]) -> str:
+        """ Set pg_blockage_layers to those of the layers that are not above the supply pins of a macro. """
+        pin_layers = f"[get_db insts {inst}] .base_cell.pg_base_pins.physical_pins.layer_shapes.layer"
+        return "\n".join([
+            f"set pg_pin_layers [get_db {pin_layers} -if {{.type == routing}}]",
+            "set pg_pin_top [lindex [lsort -integer [get_db $pg_pin_layers .route_index]] end]",
+            f"set pg_blockage_layers [lmap layer {{{' '.join(layers)}}} {{",
+            "    if {$pg_pin_top ne {} && [get_db [get_db layers $layer] .route_index] > $pg_pin_top} continue",
+            "    set layer",
+            "}]",
+        ])
+
     def generate_floorplan_py(self) -> List[str]:
         """
         Generate floorplan.py content — Python-native equivalent of generate_floorplan_tcl.
@@ -2319,8 +2472,13 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                                 f"_pg_blockage_shape = db().get(db().hinsts({new_path!r}) or "
                                 f"db().insts({new_path!r})).place_halo_polygon"
                             )
+                            blockage_layers = repr(cover_layers)
+                            if constraint.top_layer is None:
+                                blockage_layers = "_pg_blockage_layers"
+                                command = self.macro_blockage_layers_tcl("{" + new_path + "}", cover_layers)
+                                output.append(f"{blockage_layers} = tcl.eval({command!r}).split()")
                             output.append(
-                                f"create_route_blockage(pg_nets=True, layers={cover_layers!r}, "
+                                f"create_route_blockage(pg_nets=True, layers={blockage_layers}, "
                                 f"polygon=_pg_blockage_shape)"
                             )
                 elif constraint.type == PlacementConstraintType.Obstruction:
@@ -2558,7 +2716,12 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
                             inst=new_path, s=place_push_out))
                         output.append("set pg_blockage_shape [get_db [get_db hinsts {inst}][get_db insts {inst}] .place_halo_polygon]".format(
                             inst=new_path))
-                        output.append("create_route_blockage -pg_nets -layers {{{layers}}} -polygon $pg_blockage_shape".format(layers=" ".join(cover_layers)))
+                        blockage_layers = "{" + " ".join(cover_layers) + "}"
+                        if constraint.top_layer is None:
+                            blockage_layers = "$pg_blockage_layers"
+                            output.append(self.macro_blockage_layers_tcl(new_path, cover_layers))
+                        output.append(f"create_route_blockage -pg_nets -layers {blockage_layers} "
+                                      f"-polygon $pg_blockage_shape")
 
                 elif constraint.type == PlacementConstraintType.Obstruction:
                     obs_types = get_or_else(constraint.obs_types, [])  # type: List[ObstructionType]
@@ -2763,6 +2926,14 @@ class Innovus(HammerPlaceAndRouteTool, CadenceTool):
 
     def power_straps(self) -> bool:
         """Place the power straps for the design."""
+        # The power specification is read while the blocks are expanded, so their own pins get their nets here
+        if self.hierarchical_mode.is_nonleaf_hierarchical() and \
+                self.get_setting("vlsi.inputs.power_spec_mode") in ("auto", "empty"):
+            nets = self.get_independent_power_nets() + self.get_independent_ground_nets()
+            net_of = {net.name: net.name for net in nets}
+            net_of.update({pin: net.name for net in nets for pin in net.pins or []})
+            for pin, name in net_of.items():
+                self.verbose_append(f"connect_global_net {name} -type pg_pin -pin_base_name {pin} -all")
         if self.use_python:
             power_straps_py = os.path.join(self.run_dir, "power_straps.py")
             self.write_contents_to_path("\n".join(self._build_power_straps_py()), power_straps_py)

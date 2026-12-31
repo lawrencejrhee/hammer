@@ -58,21 +58,23 @@ def _crashed_at_step3(tmp_path: Path, monkeypatch) -> Path:
     """A syn whose step3 failed after the tool confirmed the pre_step2 and pre_step3 checkpoints."""
     real = MockSynth.step3
     failing = {"on": True}
+    rundir = tmp_path / "obj" / "syn-rundir"
 
     def step3(self) -> bool:
-        return False if failing["on"] else real(self)
+        if not failing["on"]:
+            return real(self)
+        t = time.time() - 100
+        for i, step in enumerate(["step2", "step3"]):
+            (rundir / f"pre_{step}").write_text("db")
+            os.utime(rundir / f"pre_{step}", (t + i, t + i))
+        (rundir / "genus.log").write_text("".join(
+            f"Finished exporting design database to file 'pre_{s}'\n" for s in ["step2", "step3"]))
+        return False
     monkeypatch.setattr(MockSynth, "step3", step3)
     _config(tmp_path)
     assert _syn(tmp_path) != 0
     failing["on"] = False
-    rundir = tmp_path / "obj" / "syn-rundir"
     assert _marker(rundir)["resumed_from"] is None
-    t = time.time() - 100
-    for i, step in enumerate(["step2", "step3"]):
-        (rundir / f"pre_{step}").write_text("db")
-        os.utime(rundir / f"pre_{step}", (t + i, t + i))
-    (rundir / "genus.log").write_text("".join(
-        f"Finished exporting design database to file 'pre_{s}'\n" for s in ["step2", "step3"]))
     return rundir
 
 
@@ -103,7 +105,7 @@ def test_a_synthesis_code_change_restarts_syn_from_step1(tmp_path, monkeypatch, 
     assert _syn(tmp_path) == 0
     assert _marker(rundir)["resumed_from"] is None
     assert _marker(rundir)["stage_key"] != key
-    assert list(rundir.glob("pre_*")) == []
+    assert sorted(p.name for p in rundir.glob("pre_*")) == ["pre_step2", "pre_step3"]
     assert (tmp_path / "mock" / "step1.txt").exists()
 
 

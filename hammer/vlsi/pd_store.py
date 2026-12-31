@@ -1842,18 +1842,18 @@ def list_artifacts(limit: int = 20) -> List[Tuple[Any, ...]]:
 
 
 def _stage_relevant_keys(master_db: Dict[str, Any], stage_tag: str) -> Dict[str, Any]:
-    from hammer.vlsi.fingerprints import OWNED_STAGE_TAGS
+    from hammer.vlsi.fingerprints import GLOBAL_SCOPE, owner
     own_prefix = stage_tag + "."
     output_prefix = stage_tag + ".outputs"
     out: Dict[str, Any] = {}
     control = run_control_keys(master_db)
     for k, v in master_db.items():
-        if k.endswith(".needsToRerun") or k in control:
+        if ".needsToRerun" in k or k in control:
             continue
         if k.startswith(own_prefix):
             if not k.startswith(output_prefix):
                 out[k] = v
-        elif not k.startswith(OWNED_STAGE_TAGS):
+        elif owner(k) == GLOBAL_SCOPE:
             out[k] = v
     return out
 
@@ -2820,14 +2820,20 @@ def list_design_shares() -> List[Dict[str, Any]]:
     return [dict(zip(keys, row)) for row in rows]
 
 
+def is_run_note(name: str) -> bool:
+    """Whether a file of this name is what last_run notes in a run folder about the run that made it."""
+    return re.fullmatch(r"\.\w+-last-run\.json", os.path.basename(name)) is not None
+
+
 def tar_directory(path: Path, arcname: Optional[str] = None) -> bytes:
-    """gzip-compressed tar of ``path``. ``arcname`` controls the root entry."""
+    """gzip-compressed tar of ``path`` without its run note. ``arcname`` controls the root entry."""
     path = Path(path)
     if not path.is_dir():
         raise FileNotFoundError(f"Not a directory: {path}")
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        tar.add(str(path), arcname=arcname or path.name, recursive=True)
+        tar.add(str(path), arcname=arcname or path.name, recursive=True,
+                filter=lambda member: None if is_run_note(member.name) else member)
     return buf.getvalue()
 
 
@@ -2919,6 +2925,20 @@ def _extract_like_tar_filter(tar: tarfile.TarFile, dest: Path) -> None:
             continue
         os.utime(dirpath, (member.mtime, member.mtime))
         os.chmod(dirpath, member.mode)
+
+
+def file_in_tar(data: bytes, name: str) -> Optional[bytes]:
+    """The content of the file name in the folder that tar_directory packed, or None without one."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for member in tar:
+            path = member.name.partition("/")[2]
+            if path == name:
+                content = tar.extractfile(member)
+                return content.read() if content is not None else None
+            if path > name:
+                # tar_directory adds the files in the order of their names.
+                break
+    return None
 
 
 def untar_to_directory(data: bytes, dest: Path, as_name: Optional[str] = None) -> Optional[str]:

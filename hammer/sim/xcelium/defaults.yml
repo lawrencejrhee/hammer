@@ -34,3 +34,17 @@ sim.xcelium:
   # Opts to access elaboration step in xcelium.
   elab_opts: null
 
+# Settings related to waveform dumping
+sim.inputs.waveform:
+  # Type of the dump: "VCD", "EVCD" or "SHM". Nothing is dumped if null.
+  type: null
+  # Name of the dump without its extension
+  dump_name: "waveform"
+  # If true, compress the dump.
+  compression: False
+  # Scopes and signals to dump, each given to a probe command of its own
+  probe_paths: null
+  # Further Tcl commands to run before the simulation starts
+  tcl_opts: null
+  # Size of one SHM file
+  shm_incr: "5G"

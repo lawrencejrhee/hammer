@@ -25,8 +25,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Union, cast
 
-from hammer.vlsi.fingerprints import (_MISSING_ERRNOS, Roots, _norm, debug_record, digest_lines, file_line,
-                                      path_roots, sha256_file, skip_name, tokenize_value)
+from hammer.vlsi.fingerprints import (_ACTION_NAMES, _MISSING_ERRNOS, Handled, NameLookup, Roots, _dir_prefixes,
+                                      _norm, _own_rundir, _work_dir, action_memo, debug_record, digest_lines, file_line,
+                                      named_line, path_roots, script_language, sha256_file, skip_name, tokenize_value)
 from hammer.vlsi.pd_store import KNOWN_STAGE_TAGS
 
 SERIALIZER = "neutral-ast-1"
@@ -63,11 +64,13 @@ _INFRA_FILES: Tuple[str, ...] = (
     "vlsi/sim_tests.py",
     "vlsi/rtl_check.py",
     "vlsi/fingerprints.py",
+    "vlsi/last_run.py",
     "vlsi/code_fingerprints.py",
     "vlsi/submit_command.py",
     "vlsi/hammer_build_systems.py",
     "vlsi/sledge_settings.py",
     "vlsi/legacy_hammer.py",
+    "vlsi/hook_files.py",
     "vlsi/design_share.py",
 )
 
@@ -605,6 +608,22 @@ def _import_unit(name: str) -> Optional[Unit]:
     return _hammer_package(parts[1], parts[2])
 
 
+def _helper_unit(name: str, units: Dict[str, Tuple[str, ...]]) -> Optional[Unit]:
+    """A module outside hammer that a tool's code imports, an installed one only when its top package already holds
+    the tool or a base class; None for the standard library, other installed packages and files in units."""
+    if name.split(".")[0] == "hammer":
+        return None
+    path, _ = _resolve_import(name)
+    if not path:
+        return None
+    if _is_foreign(path) and name.split(".")[0] not in {label.split(".")[0] for label in units}:
+        return None
+    path = _norm(path)
+    if any(path == p or path.startswith(p + os.sep) for paths in units.values() for p in paths):
+        return None
+    return name, (path,)
+
+
 def _tool_class(mod: ModuleType) -> Optional[type]:
     tool = getattr(mod, "tool", None)
     if tool is None:
@@ -619,7 +638,8 @@ def _tool_units(mod: ModuleType) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, 
         units[own[0]] = own[1]
     cls = _tool_class(mod)
     for klass in (cls.__mro__ if cls is not None else ()):
-        unit = _module_unit(sys.modules.get(klass.__module__))
+        base = sys.modules.get(klass.__module__)
+        unit = _module_unit(base, own=not _is_stdlib(getattr(base, "__file__", None) or ""))
         if unit is not None and unit[0] not in units:
             units[unit[0]] = unit[1]
     files: Dict[str, List[Tuple[str, str]]] = {}
@@ -633,7 +653,7 @@ def _tool_units(mod: ModuleType) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, 
                 continue
             modname = _module_name(label, rel, single)
             for name in _imported_names(full, modname, rel.endswith("__init__.py")):
-                unit = _import_unit(name)
+                unit = _import_unit(name) or _helper_unit(name, units)
                 if unit is not None and unit[0] not in units:
                     units[unit[0]] = unit[1]
                     pending.append(unit[0])
@@ -649,7 +669,8 @@ def tool_lines(tool_module: Union[str, ModuleType, None]) -> List[str]:
 
 
 def tool_fingerprint(tool_module: Union[str, ModuleType, None]) -> str:
-    """<stage>.tool_fingerprint_sha256: the tool's package, its MRO packages and the hammer packages it imports."""
+    """<stage>.tool_fingerprint_sha256: the tool's package, its MRO packages, and the hammer packages and helper
+    modules it imports."""
     lines = tool_lines(tool_module)
     debug_record(f"tool:{getattr(tool_module, '__name__', tool_module)}", lines)
     return digest_lines(lines)
@@ -711,6 +732,8 @@ _ABS_TOKEN_RE = re.compile(r"(/[A-Za-z0-9._+@%=-]+(?:/[A-Za-z0-9._+@%=-]+)+)")
 _ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+")
 _EVERYTHING = "*"
 _FUNC_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_NAMED_CODE = (*_FUNC_DEFS, ast.ClassDef)
+_ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
 _SHARED_BASES = frozenset({"self", "cls"})
 
 _SOURCES: Dict[str, bytes] = {}
@@ -894,6 +917,18 @@ class _HookModule:
         return self.name if os.path.basename(self.path) == "__init__.py" else self.name.rpartition(".")[0]
 
 
+def _import_aliases(mods: Iterable[_HookModule]) -> Dict[str, Set[str]]:
+    """The names behind those that the modules import as another name."""
+    aliases: Dict[str, Set[str]] = {}
+    for mod in mods:
+        for x in (ast.walk(mod.tree) if mod.tree is not None else ()):
+            if isinstance(x, (ast.Import, ast.ImportFrom)):
+                for a in x.names:
+                    if a.asname and a.asname != a.name:
+                        aliases.setdefault(a.asname, set()).add(a.name.rsplit(".", 1)[-1])
+    return aliases
+
+
 class _HookAnalysis:
     """Attribution by subtraction: which code units only other stages' hook getters reach."""
 
@@ -928,13 +963,7 @@ class _HookAnalysis:
                 self.by_name.setdefault(n, []).append(u)
             for n in u.stores:
                 self.writers.setdefault(n, []).append(u)
-        self.aliases: Dict[str, Set[str]] = {}
-        for mod in mods:
-            for x in (ast.walk(mod.tree) if mod.tree is not None else ()):
-                if isinstance(x, (ast.Import, ast.ImportFrom)):
-                    for a in x.names:
-                        if a.asname and a.asname != a.name:
-                            self.aliases.setdefault(a.asname, set()).add(a.name.rsplit(".", 1)[-1])
+        self.aliases = _import_aliases(mods)
         global_refs = _refs([n for mod in mods for n in mod.loose], import_time=True)
         self.stage_reach = {s: self.reach([u for u in self.units if u.seed == s]) for s in _HOOK_STAGES}
         any_stage: Set[_HookUnit] = set().union(*self.stage_reach.values())
@@ -1064,12 +1093,91 @@ def _literal_paths(mod: _HookModule, nodes: Iterable[ast.AST], values: Iterable[
     return found
 
 
-def _literal_line(path: str, roots: Roots) -> str:
+def _literal_line(path: str, roots: Roots, memo: Optional[Dict[str, str]] = None) -> str:
+    """The line of a file that hook code names, which is worked out again for each action that has a memo."""
     key = (path, tuple((p, t) for p, t in roots))
-    hit = _LITERALS.get(key)
-    if hit is None:
-        hit = _LITERALS[key] = file_line(path, roots)
-    return hit
+    if memo is not None or key not in _LITERALS:
+        _LITERALS[key] = file_line(path, roots, memo)
+    return _LITERALS[key]
+
+
+def _settings_and_build_dir(driver: Any) -> Tuple[Dict[str, Any], Optional[str]]:
+    database = getattr(driver, "database", None)
+    return database.get_config() if database is not None else {}, getattr(driver, "obj_dir", None)
+
+
+def files_handled(driver: Any, cli: Any) -> Handled:
+    """The files that the project's modules write and read, which are the same for every action."""
+    from hammer.vlsi.hook_files import HookCode
+    settings, obj_dir = _settings_and_build_dir(driver)
+    code = [(mod, [mod.tree]) for mod in _analyzed_modules(driver, cli, [])
+            if mod.tree is not None and not mod.path.startswith(_HAMMER + os.sep)]
+    run_dir = os.path.join(obj_dir, "any-rundir") if obj_dir else None
+    lookup = NameLookup([_work_dir()], run_dir, settings, obj_dir)
+    return Handled(*HookCode(code, lookup, {}).files()[1:]) if code else Handled()
+
+
+def _files_of_code(driver: Any, cli: Any, stage: str,
+                   code: List[Tuple[_HookModule, List[Any]]]) -> Tuple[NameLookup, Set[str], Handled]:
+    """Where the code of a stage finds files, those that it names outside the run folder, and those that it handles."""
+    from hammer.vlsi.hook_files import HookCode
+    settings, obj_dir = _settings_and_build_dir(driver)
+    run_dir = _own_rundir(driver, cli, stage) if stage in _ACTION_NAMES else None
+    lookup = NameLookup([_work_dir()], run_dir, settings, obj_dir)
+    attributes = {"run_dir": [lookup.run_dir] if lookup.run_dir else [],
+                  "top_module": [settings.get(f"{stage}.inputs.top_module")]}
+    named, written, read = HookCode(code, lookup, attributes).files()
+    return lookup, {p for p in named if not p.startswith(lookup.own)}, Handled(written, read)
+
+
+def _tool_modules(tool_module: str) -> Tuple[Optional[type], List[_HookModule]]:
+    """The class of a tool, and the modules outside the hammer package that make it up or that those import, of the
+    installed ones only those in the packages of the tool and of its base classes."""
+    cls = _tool_class(importlib.import_module(tool_module))
+    todo = [tool_module, *(klass.__module__ for klass in (cls.__mro__ if cls is not None else ()))]
+    tops = {name.split(".")[0] for name in todo}
+    found: Dict[str, _HookModule] = {}
+    while todo:
+        name = todo.pop()
+        path = os.path.realpath(_resolve_import(name)[0] or "")
+        if path in found or not path.endswith(".py") or path.startswith(_HAMMER + os.sep) or _is_stdlib(path) \
+                or _is_foreign(path) and name.split(".")[0] not in tops:
+            continue
+        mod = found[path] = _HookModule(path, _live_module(name, path), name)
+        todo += _tree_imports(mod.tree, mod.package()) if mod.tree is not None else []
+    return cls, [mod for _, mod in sorted(found.items())]
+
+
+def files_in_tool(driver: Any, cli: Any, stage: str, roots: Roots, memo: Dict[str, str]) -> Tuple[List[str], Handled]:
+    """Lines for the files outside the build folder that the code of a stage's tool names if the tool lies outside the
+    hammer package, and the files that this code handles."""
+    tool = _settings_and_build_dir(driver)[0].get(f"vlsi.core.{stage}_tool")
+    code = _code_of_tool(*_tool_modules(tool)) if tool and isinstance(tool, str) else []
+    if not code:
+        return [], Handled()
+    _, named, handled = _files_of_code(driver, cli, stage, code)
+    built = _dir_prefixes(getattr(driver, "obj_dir", None))
+    return [file_line(p, roots, memo) for p in sorted(named) if not os.path.realpath(p).startswith(built)], handled
+
+
+def _file_lines(driver: Any, cli: Any, stage: str, analysis: _HookAnalysis, kept: Set[_HookUnit],
+                roots: Roots) -> List[str]:
+    """_literal_lines without the files that the kept code of a project writes and does not read, and file| lines for
+    the files that it names in other ways and for what the scripts and rule decks among them name in turn."""
+    code = [(mod, [u.node for u in analysis.units if u in kept and u.mod is mod] + mod.loose)
+            for mod in analysis.mods if not mod.path.startswith(_HAMMER + os.sep)]
+    lookup, named_files, (written, read) = _files_of_code(driver, cli, stage, code)
+    left_out = _config_files(driver) | written - read
+    memo = action_memo(driver)
+    literal = _literal_lines(analysis, kept, roots, left_out, memo)
+    lines, paths = set(literal), {p for p in named_files if os.path.realpath(p) not in left_out}
+    lines.update("file|" + _literal_line(p, roots, memo) for p in paths)
+    for named in lookup.behind([(p, script_language(p, stage in ("drc", "lvs"))) for p in sorted(paths)]):
+        line = _literal_line(named.path, roots, memo)
+        if "file|" + line not in lines:
+            line = _LITERALS[named.path, ((named.words, ""),)] = named_line(named, line)
+            lines.add("file|" + line)
+    return literal + sorted(lines - set(literal))
 
 
 def _config_files(driver: Any) -> Set[str]:
@@ -1080,7 +1188,8 @@ def _config_files(driver: Any) -> Set[str]:
     return {os.path.realpath(n) for n in names if isinstance(n, str) and n}
 
 
-def _literal_lines(analysis: _HookAnalysis, kept: Set[_HookUnit], roots: Roots, config_files: Set[str]) -> List[str]:
+def _literal_lines(analysis: _HookAnalysis, kept: Set[_HookUnit], roots: Roots, config_files: Set[str],
+                   memo: Optional[Dict[str, str]] = None) -> List[str]:
     """file| lines for the kept code's literal files, leaving out the config files the database covers."""
     paths: Set[str] = set()
     for mod in analysis.mods:
@@ -1092,7 +1201,74 @@ def _literal_lines(analysis: _HookAnalysis, kept: Set[_HookUnit], roots: Roots, 
                 if isinstance(u.node, (ast.Assign, ast.AnnAssign)):
                     values.extend(v for v in (_live_str(names.get(n)) for n in sorted(u.names)) if v)
         paths |= _literal_paths(mod, [u.node for u in units] + mod.loose, values)
-    return ["file|" + _literal_line(p, roots) for p in sorted(paths) if os.path.realpath(p) not in config_files]
+    return ["file|" + _literal_line(p, roots, memo) for p in sorted(paths) if os.path.realpath(p) not in config_files]
+
+
+def _names_in(code: List[Tuple[_HookModule, List[Any]]], db: Dict[str, Any]) -> Set[str]:
+    """The strings in the code of some modules and the names that it puts together to ask for settings."""
+    from hammer.vlsi.hook_files import HookCode
+    names = {x.value for _, nodes in code for node in nodes for x in ast.walk(node)
+             if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    return names | HookCode(code, NameLookup([], settings=db), {}).settings()
+
+
+def _other_stage_lines(driver: Any, cli: Any, stage: str, analysis: _HookAnalysis, kept: Set[_HookUnit]) -> List[str]:
+    """Lines for the settings of other stages that kept code outside the hammer package names."""
+    from hammer.vlsi import fingerprints
+    code = [(mod, [u.node for u in analysis.units if u in kept and u.mod is mod] + mod.loose)
+            for mod in analysis.mods if not mod.path.startswith(_HAMMER + os.sep)]
+    database = getattr(driver, "database", None)
+    if not code or database is None:
+        return []
+    db = json.loads(database.get_database_json())
+    return fingerprints.other_stage_key_lines(db, _names_in(code, db), stage, path_roots(driver),
+                                              fingerprints.action_memo(driver),
+                                              fingerprints._own_rundir(driver, cli, stage))
+
+
+def _code_of_tool(cls: Optional[type], mods: List[_HookModule]) -> List[Tuple[_HookModule, List[Any]]]:
+    """The code of a tool's modules without the other tools in them and what only those use."""
+    from hammer.vlsi.hammer_tool import HammerTool
+    bodies = [(mod, [st for st in mod.tree.body if _simple_targets(st) != ["__all__"]])
+              for mod in mods if mod.tree is not None]
+    aliases = _import_aliases(mods)
+    defined: Dict[str, List[ast.AST]] = {}
+    own: Set[ast.AST] = set()
+    others: List[ast.AST] = []
+    for mod, body in bodies:
+        for st in body:
+            names = _simple_targets(st) or [] if isinstance(st, _ASSIGNMENTS) else []
+            for name in [st.name] if isinstance(st, _NAMED_CODE) else names:
+                defined.setdefault(name, []).append(st)
+            live = getattr(mod.live, st.name, None) if isinstance(st, ast.ClassDef) else None
+            if cls is not None and isinstance(live, type):
+                if live in cls.__mro__:
+                    own.add(st)
+                elif issubclass(live, HammerTool):
+                    others.append(st)
+
+    def used(start: Iterable[ast.AST]) -> Set[ast.AST]:
+        seen: Set[ast.AST] = set()
+        todo = list(start)
+        while todo:
+            st = todo.pop()
+            if st not in seen:
+                seen.add(st)
+                for ref in _refs([st], import_time=not isinstance(st, _NAMED_CODE)):
+                    todo += [d for name in (ref, *aliases.get(ref, ())) for d in defined.get(name, ())]
+        return seen
+
+    theirs = used(others)
+    every = [st for _, body in bodies for st in body]
+    defined[_EVERYTHING] = every
+    kept = used(st for st in every if st in own or st not in theirs)
+    return [(mod, [st for st in body if st in kept]) for mod, body in bodies]
+
+
+def names_in_tool(tool_module: str, db: Dict[str, Any]) -> Set[str]:
+    """_names_in the code of a tool that lies outside the hammer package."""
+    code = _code_of_tool(*_tool_modules(tool_module))
+    return _names_in(code, db) if code else set()
 
 
 def _canon(value: Any, roots: Roots, depth: int = 0) -> Any:
@@ -1210,6 +1386,35 @@ class _Covered:
         if path in self.framework:
             return True
         return any(path == p or path.startswith(p.rstrip(os.sep) + os.sep) for p in self.packages())
+
+
+def _env_code_lines(driver: Any, cli: Any, stage: str, tool_name: Optional[str], analysis: _HookAnalysis,
+                    kept: Set[_HookUnit], roots: Roots, lines: Iterable[str]) -> List[str]:
+    """Lines for the environment variables that the kept hook code, the files that it names and the tool's own files
+    read, without what belongs to the hammer package."""
+    from hammer.vlsi import fingerprints
+    signoff = stage in ("drc", "lvs")
+    in_tree = _HAMMER + os.sep
+    code: List[bytes] = []
+    for mod in analysis.mods:
+        if mod.tree is not None and not mod.path.startswith(in_tree):
+            source = _source(mod.path).splitlines()
+            nodes: List[Any] = mod.loose + [u.node for u in kept if u.mod is mod]
+            code += [line for node in nodes for line in source[node.lineno - 1:node.end_lineno]]
+    reads = fingerprints.EnvReads()
+    reads.text(b"\n".join(code), code=True, files=False)
+    name = tool_name if tool_name is not None else _tool_setting(driver, stage)
+    try:
+        units = _tool_units(importlib.import_module(name))[1] if name else {}
+    except Exception:
+        units = {}
+    files = {full for unit in units.values() for full, _ in unit if not os.path.realpath(full).startswith(in_tree)}
+    literal = {"file|" + line: path for (path, _), line in _LITERALS.items() if not line.startswith("<HAMMER>/")}
+    files.update(literal[line] for line in lines if line in literal)
+    for path in files:
+        reads.file(path, signoff)
+    own_rundir = fingerprints._own_rundir(driver, cli, stage) if stage in fingerprints._ACTION_NAMES else None
+    return reads.lines(signoff, roots, fingerprints.action_memo(driver), own_rundir)
 
 
 def _step_lines(func: Any, analyzed: Set[str], covered: _Covered, roots: Roots = ()) -> List[str]:
@@ -1331,15 +1536,17 @@ def hooks_lines(driver: Any, cli: Any, stage_tag: str, tech_hooks: Optional[Iter
                 extra.add(head.rsplit(".", 1)[-1])
     analysis = _HookAnalysis(mods, _base_names())
     kept = analysis.kept(stage, extra)
+    lines.extend(_other_stage_lines(driver, cli, stage, analysis, kept))
     roots = path_roots(driver) if driver is not None else []
     lines.extend(analysis.module_lines(kept))
-    lines.extend(_literal_lines(analysis, kept, roots, _config_files(driver)))
+    lines.extend(_file_lines(driver, cli, stage, analysis, kept, roots))
     covered = _Covered(driver, stage, tool_name)
     for src, actions in sources:
         for i, action in enumerate(actions):
             if action.step is not None:
                 step_lines = _step_lines(action.step.func, analyzed, covered, roots)
                 lines.extend(f"step|{src}|{i:04d}|{line}" for line in step_lines)
+    lines.extend(_env_code_lines(driver, cli, stage, tool_name, analysis, kept, roots, lines))
     return lines
 
 

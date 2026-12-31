@@ -27,7 +27,7 @@ The outputs of the flow by default reside in `OBJ_DIR=build-<pdk>-<tools>/<desig
 ### Configs
 
 The Hammer configuration files consist of environment (`ENV_YML`) and project (`PROJ_YMLS`) configurations.
-The environment configs take precedence over ALL project configs.
+ALL project configs take precedence over the environment configs.
 The order of precedence for the project configs reads from right to left (i.e. each file overrides all files to its left).
 All configuration files are summarized below.
 
@@ -36,10 +36,9 @@ All configuration files are summarized below.
 CONFS ?= $(PDK_CONF) $(TOOLS_CONF) $(DESIGN_CONF) $(DESIGN_PDK_CONF) $(SIM_CONF) $(POWER_CONF)
 ```
 
-- `ENV_YML`- Environment configs that specify CAD tool license servers and paths are in `configs-env`.
-  This will take precedence over any other config file
+- `ENV_YML`- Environment configs that specify CAD tool license servers and paths are in `configs-env`
 - `PDK_CONF` - PDK configs shared across all runs with this PDK are in `configs-pdk`
-- `TOOLS_CONF` - Tool configs to select which CAD tool flow to use are in `configs-tools`
+- `TOOLS_CONF` - Tool configs to select which CAD tool flow to use are in `configs-tool`
 - Design-specific configs are located in `configs-design/<design>`, and are summarized below:
     - `DESIGN_CONF` - the common design config (design input files, anything else design-specific)
     - `DESIGN_PDK_CONF` - PDK-specific configs for this particular design (clock, placement, pin constraints)
@@ -56,7 +55,7 @@ Specify the appropriate `env/tools/pdk/design` variables to select which configs
 
 ```shell
 make build
-# same as: `make env=bwrc tools=cm pdk=sky130 design=pass build`
+# same as: `make env=bwrc tools=cm pdk=sky130 design=gcd build`
 ```
 
 Hammer will generate a Makefile fragment in `OBJ_DIR/hammer.d`.
@@ -118,12 +117,14 @@ These actions are summarized in more detail:
 
 ### Flow Customization
 
-If at any point you would like to use custom config files (that will override any previous configs), assign the `extra` Make variable to a space-separated list of these files.
-For example, to run the `pass` design with `sky130` through the commercial flow, but run LVS with Cadence Pegasus instead of the default Siemens Calibre,
-simply run the following:
+If at any point you would like to use custom config files (that will override any previous configs), assign the `extra` Make variable to a space-separated list of these files, in every `make` command of the flow.
+For example, the commercial flow runs DRC and LVS with Cadence Pegasus. To run LVS of the `pass` design with Siemens Calibre instead,
+write `vlsi.core.lvs_tool: "hammer.lvs.calibre"` into a file `calibre.yml` and run the following.
+Calibre needs the private `hammer-mentor-plugins`. ASAP7 needs Calibre for DRC and LVS, because it has rule decks only for this tool.
 
 ```shell
-make extra="configs-tool/pegasus.yml" build
+make design=pass extra="calibre.yml" build
+make design=pass extra="calibre.yml" lvs
 ```
 
 To use the [Hammer step flow control](https://hammer-vlsi.readthedocs.io/en/stable/Hammer-Use/Flow-Control.html), prepend `redo-` to any VLSI flow action,
@@ -148,7 +149,8 @@ Clone the [asap7 repo](https://github.com/The-OpenROAD-Project/asap7) somewhere 
 ### Sky130 Install
 
 Refer to the [Hammer Sky130 plugin README](https://hammer-vlsi.readthedocs.io/en/stable/Technology/Sky130.html)
-to install the Sky130 PDK, then reference the path in your `ENV_YML` config (only the `technology.sky130.sky130A` key is required).
+to install the Sky130 PDK, then reference the path in your `ENV_YML` config with the `technology.sky130.sky130A` key.
+DRC and LVS with `tools=cm` also need `technology.sky130.sky130_cds`, and the design `sram_wrapper_sky130` needs `technology.sky130.sram22_sky130_macros`.
 
 ## Pipecleaning
 
@@ -158,6 +160,7 @@ We have provided several reference designs of increasing complexity to aid with 
 - `gcd`: computes greatest common denominator, good for testing more complex logic
 - `sram_wrapper_sky130`: example wrapper for an SRAM instance in Sky130, useful for ensuring correct SRAM integration into flow
     - wraps any Sky130 SRAM instance available in `hammer/hammer/technology/sky130/sram-cache.json`
+    - needs Sram22 macros with the pins `ce` and `rstb`, which the macros from 2024 do not have
     - SRAM instance specified via defines in `configs-design/sram_wrapper_sky130/common.yml`
     - all SRAM configurations are loaded via these config fragments in `configs-design/sram_wrapper_sky130/sky130.yml`:
         - ```yaml

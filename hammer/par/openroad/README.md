@@ -70,6 +70,8 @@ OpenROAD uses an external tool called KLayout, which executes a custom Python sc
 (see ``par.openroad.def2stream_file`` for this file's path)
 to write the final design to a GDS file.
 This is the same process used in the default VLSI flow from OpenROAD.
+The layer numbers in the GDS come from the map file in ``par.inputs.gds_map_file``, or from the technology plugin if this key is not set.
+Without a map file, KLayout chooses the numbers itself and Hammer logs a warning.
 
 Issue Archiving
 ---------------

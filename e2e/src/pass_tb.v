@@ -31,17 +31,16 @@ module pass_tb;
         end
 
         @(posedge clk);
-        #(`CLOCK_PERIOD/4.0);
+        #(`CLOCK_PERIOD/2.0);
 
         if (out == 0) begin
             $display("***Test Failed***");
         end
 
-        #(`CLOCK_PERIOD/4.0);
         in = 0;
 
         @(posedge clk);
-        #(`CLOCK_PERIOD/4.0);
+        #(`CLOCK_PERIOD/2.0);
 
         if (out == 1) begin
             $display("***Test Failed***");

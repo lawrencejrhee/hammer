@@ -84,12 +84,14 @@ class HammerDriver:
         HammerVLSISettings.load_builtins_and_core(self.database)
 
         # Read in the environment config for paths to CAD tools, etc.
+        environment_configs: List[dict] = []
         for config in options.environment_configs:
             if not os.path.exists(config):
                 self.log.error("Environment config %s does not exist!" % (config))
             config_str = Path(config).read_text()
             is_yaml = config.endswith(".yml")
-            self.database.update_environment([hammer_config.load_config_from_string(config_str, is_yaml, str(Path(config).resolve().parent))])
+            environment_configs.append(hammer_config.load_config_from_string(config_str, is_yaml, str(Path(config).resolve().parent)))
+        self.database.update_environment(environment_configs)
 
         # Read in the project config to find the syn, par, and tech.
         project_configs: List[dict] = []
@@ -545,7 +547,7 @@ class HammerDriver:
             self.database.get_setting("vlsi.inputs.hierarchical.mode"))
         # Special case: if non-leaf hierarchical and gate-level, append ilm sim netlists
         if sim_tool.hierarchical_mode.is_nonleaf_hierarchical() and sim_tool.level.is_gatelevel():
-            for ilm in sim_tool.get_input_ilms():
+            for ilm in sim_tool.get_input_ilms(full_tree=True):
                 if isinstance(ilm.sim_netlist, str):
                     sim_tool.input_files.append(ilm.sim_netlist)
         sim_tool.input_files = self.database.get_setting("sim.inputs.input_files")
@@ -619,6 +621,11 @@ class HammerDriver:
         power_tool.saifs = self.database.get_setting("power.inputs.saifs", nullvalue=[])
 
         power_tool.input_files = self.database.get_setting("power.inputs.input_files", nullvalue=[])
+        # Special case: if non-leaf hierarchical and post-synthesis, append ilm sim netlists
+        if power_tool.hierarchical_mode.is_nonleaf_hierarchical() and power_tool.level == FlowLevel.SYN:
+            for ilm in power_tool.get_input_ilms(full_tree=True):
+                if isinstance(ilm.sim_netlist, str):
+                    power_tool.input_files.append(ilm.sim_netlist)
         power_tool.sdc = self.database.get_setting("power.inputs.sdc", nullvalue="")
         power_tool.top_module = self.database.get_setting("power.inputs.top_module", nullvalue="")
         power_tool.tb_name = self.database.get_setting("power.inputs.tb_name", nullvalue="")
@@ -686,7 +693,7 @@ class HammerDriver:
             self.database.get_setting("vlsi.inputs.hierarchical.mode"))
         # Special case: if non-leaf hierarchical, append ilm sim netlists
         if formal_tool.hierarchical_mode.is_nonleaf_hierarchical():
-            for ilm in formal_tool.get_input_ilms():
+            for ilm in formal_tool.get_input_ilms(full_tree=True):
                 if isinstance(ilm.sim_netlist, str):
                     formal_tool.input_files.append(ilm.sim_netlist)
         formal_tool.reference_files = self.database.get_setting("formal.inputs.reference_files")
@@ -762,6 +769,7 @@ class HammerDriver:
             return False
         timing_tool.post_synth_sdc = self.database.get_setting("timing.inputs.post_synth_sdc")
         timing_tool.spefs = self.database.get_setting("timing.inputs.spefs")
+        timing_tool.post_par_sdcs = self.database.get_setting("timing.inputs.post_par_sdcs")
         timing_tool.def_file = self.database.get_setting("timing.inputs.def_file")
 
         self.timing_tool = timing_tool
@@ -1073,6 +1081,8 @@ class HammerDriver:
         """
         try:
             input_files = deeplist(output_dict["synthesis.outputs.output_files"])
+            if output_dict.get("synthesis.outputs.netlist_with_ilms"):
+                input_files = [output_dict["synthesis.outputs.netlist_with_ilms"]]
             result = {
                 "timing.inputs.input_files": input_files,
                 "timing.inputs.input_files_meta": "append",
@@ -1147,6 +1157,9 @@ class HammerDriver:
         """
         try:
             reference_files = deeplist(output_dict["par.inputs.input_files"])
+            # The synthesized netlist of a hierarchical design leaves its blocks out.
+            reference_files += [ilm["sim_netlist"] for ilm in output_dict.get("vlsi.inputs.ilms") or []
+                                if ilm.get("sim_netlist")]
             input_files = deeplist([output_dict["par.outputs.output_sim_netlist"]])
             result = {
                 "formal.inputs.input_files": input_files,
@@ -1179,6 +1192,7 @@ class HammerDriver:
                 "timing.inputs.top_module": output_dict["par.inputs.top_module"],
                 "timing.inputs.post_synth_sdc": output_dict["par.inputs.post_synth_sdc"],
                 "timing.inputs.spefs": output_dict["par.outputs.spefs"],
+                "timing.inputs.post_par_sdcs": output_dict.get("par.outputs.post_par_sdcs", None),
                 "timing.inputs.def_file": output_dict.get("par.outputs.def_file", None),
                 "vlsi.builtins.is_complete": False
             }  # type: Dict[str, Any]
@@ -1243,8 +1257,10 @@ class HammerDriver:
                  or None if output_dict was invalid
         """
         try:
+            ilms = output_dict["vlsi.inputs.ilms"] + output_dict["par.outputs.output_ilms"]
             result = {
-                "vlsi.inputs.ilms": output_dict["vlsi.inputs.ilms"] + output_dict["par.outputs.output_ilms"],
+                # A block with several parents is in the list of each of them.
+                "vlsi.inputs.ilms": list({ilm["module"]: ilm for ilm in ilms}.values()),
                 "vlsi.builtins.is_complete": False
             }  # type: Dict[str, Any]
             return result
@@ -1713,7 +1729,9 @@ class HammerDriver:
                     for md in pc:
                         md  # one entry dict with a list or dict
                         for mc in md.values():
-                            if config_path_key in mc:
+                            # The output of a stage, which the next stage reads, already has the path.
+                            if config_path_key in mc or \
+                                    isinstance(mc, list) and any(config_path_key in entry for entry in mc):
                                 pass
                             elif isinstance(mc, list):  # legacy (see below)
                                 mc.append({config_path_key: hier_constraint_source})

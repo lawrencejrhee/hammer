@@ -33,7 +33,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from hammer.vlsi import fingerprints
+from hammer.vlsi import fingerprints, last_run
 
 BUNDLE_VERSION = 1
 STATE_FILE = ".sledgehammer-pull.json"
@@ -100,16 +100,18 @@ def read_dag(dag_file: str) -> Dict[str, Any]:
     return found
 
 
-def _candidate_paths(value: Any, work_dir: str, suffixes: Tuple[str, ...]) -> Iterator[str]:
-    """Absolute paths a config value names: absolute tokens, and relative ones (resolved against the
-    working directory, as the tools resolve them) that look like a path or a collateral file."""
+def _candidate_paths(value: Any, work_dir: str, suffixes: Tuple[str, ...],
+                     lookup: fingerprints.NameLookup) -> Iterator[str]:
+    """Absolute paths a config value names: absolute tokens, relative ones (resolved against the working
+    directory, as the tools resolve them) that look like a path or a collateral file, and what lookup finds."""
     if isinstance(value, dict):
         for v in value.values():
-            yield from _candidate_paths(v, work_dir, suffixes)
+            yield from _candidate_paths(v, work_dir, suffixes, lookup)
     elif isinstance(value, (list, tuple)):
         for v in value:
-            yield from _candidate_paths(v, work_dir, suffixes)
+            yield from _candidate_paths(v, work_dir, suffixes, lookup)
     elif isinstance(value, str):
+        yield from (path for path, _ in lookup.files(value))
         for token in _TOKEN_SPLIT_RE.split(value):
             if not token:
                 continue
@@ -307,18 +309,21 @@ class _PathValues:
         return None
 
 
-def _hook_files(root: str, modules: Iterable[str], carried: Callable[[str], bool]) -> Tuple[List[str], List[str]]:
+def _hook_files(root: str, modules: Iterable[str], carried: Callable[[str], bool],
+                lookup: fingerprints.NameLookup) -> Tuple[List[str], List[str]]:
     """The local modules these modules import, followed from root as `python <driver>` imports them while
     ``carried`` accepts them, and the files all of them name, by literal or by a path expression of their own
     top-level values."""
     from types import SimpleNamespace
 
     from hammer.vlsi import code_fingerprints
+    from hammer.vlsi.hook_files import HookCode
     values = _PathValues(root, carried)
     todo = [(os.path.abspath(p), "") for p in modules]
     seen: Dict[str, None] = {}
     imported: List[str] = []
     named: Dict[str, None] = {}
+    code: List[Tuple[Any, List[ast.AST]]] = []
     while todo:
         path, package = todo.pop(0)
         real = os.path.realpath(path)
@@ -343,14 +348,15 @@ def _hook_files(root: str, modules: Iterable[str], carried: Callable[[str], bool
         strings = list(dict.fromkeys(str(v) for v in found if isinstance(v, (str, Path))))
         strings += [t.split("\0")[0] for s in strings if re.search(r"[\s\0]", s) for t in s.split()]
         for p in dict.fromkeys((path, real)):
-            mod = SimpleNamespace(path=p, live=None)
+            mod = SimpleNamespace(path=p, live=None, tree=tree)
             named.update(dict.fromkeys(sorted(code_fingerprints._literal_paths(mod, [tree], strings))))
+            code.append((mod, [tree]))
         for name in sorted(code_fingerprints._tree_imports(tree, package)):
             for found_path, pkg in _local_modules(root, name):
                 if found_path not in imported and carried(found_path):
                     imported.append(found_path)
                     todo.append((found_path, pkg))
-    return imported, sorted(named)
+    return imported, sorted({*named, *HookCode(code, lookup, {"run_dir": lookup.folders[1:]}).files()[0]})
 
 
 def build_bundle(design: str, work_dir: str, obj_dir: str, env_configs: Iterable[str],
@@ -364,6 +370,9 @@ def build_bundle(design: str, work_dir: str, obj_dir: str, env_configs: Iterable
     excluded = _excluded_roots()
     files: Dict[str, str] = {}  # arcname -> absolute path
     external: Dict[str, None] = {}
+    lookup = fingerprints.NameLookup([work_dir] + [os.path.join(obj_dir, f"{stage}-rundir")
+                                                   for stage in ("syn", "par", "drc", "lvs")],
+                                     settings=config, build_dir=obj_dir)
 
     def arcname(path: str) -> Optional[str]:
         """Where a file lives in the bundle, or None when it is not the bundle's to carry."""
@@ -431,7 +440,7 @@ def build_bundle(design: str, work_dir: str, obj_dir: str, env_configs: Iterable
                     if arc is not None:
                         rewrite.add(arc)
                         modules.append(os.path.join(here, name))
-            imported, named = _hook_files(here, modules, lambda p: arcname(p) is not None)
+            imported, named = _hook_files(here, modules, lambda p: arcname(p) is not None, lookup)
             for path in imported:
                 arc = add_file(path)
                 if arc is not None:
@@ -443,9 +452,18 @@ def build_bundle(design: str, work_dir: str, obj_dir: str, env_configs: Iterable
         if key.startswith("vlsi.core.stage_configs.") and isinstance(value, list):
             config_arcnames(str(path) for path in value)
     suffixes = fingerprints.collateral_suffixes() + fingerprints.RTL_INCLUDE_SUFFIXES
-    for path in dict.fromkeys(_candidate_paths(config, work_dir, suffixes)):
+    for path in dict.fromkeys(_candidate_paths(config, work_dir, suffixes, lookup)):
         if os.path.exists(path):
             add_path(path)
+    # The cache keys also cover what the scripts, rule decks and RTL among these files name.
+    rtl, dirs = ([os.path.normpath(os.path.join(work_dir, p)) for p in fingerprints._string_list(config.get(key))]
+                 for key in (fingerprints.RTL_KEY, "synthesis.inputs.include_dirs"))
+    scripts = [(path, fingerprints.script_language(path, deck=True)) for path in (*files.values(), *external)]
+    for found in lookup.behind([(path, "rtl") for path in rtl] + scripts, dirs):
+        add_path(found.path)
+    # A cached result counts only where the files that its run read are the same.
+    for path in last_run.files_read(obj_dir, work_dir):
+        add_file(path)
 
     total = sum(os.path.getsize(p) for p in files.values())
     if total > MAX_BUNDLE_BYTES:

@@ -31,6 +31,8 @@ Pins
 ----
 Pin constraints are specified using the Hammer IR key ``vlsi.inputs.pin``. PinAssignments objects are generated and passed to the place-and-route tool to place pins along specified block edges on specified metal layers. Preplaced (e.g. hard macros in hierarchical blocks) pins are also supported so that they are not routed. Additional work is planned to use this API in conjunction with the placement constraints API to allow for abutment of hierarchical blocks, which requires pins to be aligned on abutting edges.
 
+If the router cannot reach a pin beside a power strap, set ``par.innovus.pin_strap_space`` (in microns): the pins of the top level then keep that distance from the straps of their layer. Add ``_<layer name>`` to the key for a single layer. The SkyWater plugin sets it for met2 to met4.
+
 Power Straps
 ------------
 Power strap constraints are specified using multiple Hammer IR keys in the ``par`` namespace.You can find the keys in <tech>/defaults.yml under the tech plugin directory. An example from `asap7 <https://github.com/ucb-bar/hammer/blob/master/hammer/technology/asap7/defaults.yml>`__ is as follows:
@@ -38,7 +40,7 @@ Power strap constraints are specified using multiple Hammer IR keys in the ``par
 .. literalinclude:: ../../hammer/technology/asap7/defaults.yml
    :language: yaml
    :linenos:
-   :lines: 60-81
+   :lines: 64-85
    :caption: ASAP7 default power straps setting
 ..
 
@@ -47,7 +49,7 @@ The default keys for all hammer configs are defined in the `defaults.yml <https:
 .. literalinclude:: ../../hammer/config/defaults.yml
    :language: yaml
    :linenos:
-   :lines: 572-610
+   :lines: 600-693
    :caption: Hammer global default power straps setting
 ..
 
@@ -58,7 +60,7 @@ The technology Stackup information (“stackups”) can be found in the <tech>.t
 .. literalinclude:: ../../hammer/technology/asap7/asap7.tech.json
    :language: json
    :linenos:
-   :lines: 1364-1381
+   :lines: 1363-1380
    :caption: ASAP7 stackup object
 ..
 

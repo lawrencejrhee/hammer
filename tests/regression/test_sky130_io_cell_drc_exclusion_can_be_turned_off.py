@@ -1,6 +1,7 @@
 import hammer.config as hammer_config
 import hammer.technology.sky130 as sky130
 from hammer.drc.pegasus import PegasusDRC
+from hammer.logging import HammerVLSILogging
 
 IO_EXCLUSION = "exclude_cell sky130_ef_io__*"
 
@@ -9,6 +10,7 @@ class _DRC(PegasusDRC):
     def __init__(self, database, ctl):
         self._database = database
         self._ctl = ctl
+        self.logger = HammerVLSILogging.context("drc")
 
     @property
     def drc_ctl_file(self):
@@ -27,7 +29,7 @@ def _control_file(tmp_path, project):
     db = _database(project)
     tech = sky130.SKY130Tech()
     tech.set_database(db)
-    hooks = tech.get_tech_drc_hooks("pegasus")
+    hooks = [hook for hook in tech.get_tech_drc_hooks("pegasus") if hook.step.name != "pegasus_check_deck"]
     ctl = tmp_path / "pegasusdrcctl"
     ctl.write_text("// control file\n")
     tool = _DRC(db, str(ctl))
@@ -36,9 +38,9 @@ def _control_file(tmp_path, project):
     return [hook.step.name for hook in hooks], ctl.read_text().splitlines()
 
 
-def test_pegasus_drc_leaves_the_io_cells_out_by_default(tmp_path):
-    assert _database({}).get_setting("drc.pegasus.exclude_io_cells") is True
-    steps, lines = _control_file(tmp_path, {})
+def test_pegasus_drc_leaves_the_io_cells_out_when_the_exclusion_is_on(tmp_path):
+    assert _database({}).get_setting("drc.pegasus.exclude_io_cells") is False
+    steps, lines = _control_file(tmp_path, {"drc.pegasus.exclude_io_cells": True})
     assert "pegasus_drc_blackbox_io_cells" in steps
     assert lines.count(IO_EXCLUSION) == 1
 

@@ -1,6 +1,11 @@
 Cadence Joules RTL Power Tool Plugin
 ====================================
 
+Tool Setup
+----------
+
+Hammer starts ``${cadence.cadence_home}/DDI/DDI<version>/bin/joules``. Set ``power.joules.version`` (default ``231_ISR2``) to the release that you have. If Joules is in another place, set ``power.joules.joules_bin`` to its path.
+
 Tool Steps
 ----------
 

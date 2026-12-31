@@ -273,8 +273,8 @@ class Graph:
             'timing_rundir': '',
             "from_step": node.step_controls["start_before_step"],
             "after_step": node.step_controls["start_after_step"],
-            "to_step": node.step_controls["stop_before_step"],
-            "until_step": node.step_controls["stop_after_step"],
+            "to_step": node.step_controls["stop_after_step"],
+            "until_step": node.step_controls["stop_before_step"],
             'only_step': node.step_controls["only_step"],
             'output': os.path.join(node.push_dir, node.required_outputs[0]),  # TODO: fix this
             'verilog': None,

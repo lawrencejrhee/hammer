@@ -27,8 +27,8 @@ technology.sky130:
 
   # RAM paths
   sram22_sky130_macros: Optional[str]
-  # OpenRAM (no longer supported by the SRAM compiler)
-  openram_lib: str
+  # OpenRAM
+  openram_lib: Optional[str]
   # DFFRAM currently not supported
   dffram_lib:  Optional[str]
 
@@ -36,6 +36,7 @@ technology.sky130:
   pdk_home: Optional[str]
   drc_deck_sources: Optional[list[str]]
   lvs_deck_sources: Optional[list[str]]
+  lvs_blackbox_io_cells: Optional[bool]
 
   # Path to IO file
   io_file: str

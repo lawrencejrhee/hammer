@@ -316,7 +316,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         {formal_par_in}: {par_out}
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {formal_par_in} --obj_dir {obj_dir} par-to-formal
 
-        {formal_par_out}: {formal_syn_in} $(HAMMER_FORMAL_PAR_DEPENDENCIES)
+        {formal_par_out}: {formal_par_in} $(HAMMER_FORMAL_PAR_DEPENDENCIES)
         \t$(HAMMER_EXEC) {env_confs} -p {formal_par_in} $(HAMMER_EXTRA_ARGS) --formal_rundir {formal_par_run_dir} --obj_dir {obj_dir} formal{suffix}
 
         {timing_syn_in}: {syn_out}
@@ -328,7 +328,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         {timing_par_in}: {par_out}
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {timing_par_in} --obj_dir {obj_dir} par-to-timing
 
-        {timing_par_out}: {timing_syn_in} $(HAMMER_TIMING_PAR_DEPENDENCIES)
+        {timing_par_out}: {timing_par_in} $(HAMMER_TIMING_PAR_DEPENDENCIES)
         \t$(HAMMER_EXEC) {env_confs} -p {timing_par_in} $(HAMMER_EXTRA_ARGS) --timing_rundir {timing_par_run_dir} --obj_dir {obj_dir} timing{suffix}
 
         # Redo steps
@@ -347,7 +347,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         \t$(HAMMER_EXEC) {env_confs} -p {power_sim_rtl_in} $(HAMMER_EXTRA_ARGS) --power_rundir {power_rtl_run_dir} --obj_dir {obj_dir} power{suffix}
 
         redo-syn{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} {p_syn_in} $(HAMMER_EXTRA_ARGS) --obj_dir {obj_dir} syn{suffix}
+        \t$(HAMMER_EXEC) {env_confs} {p_syn_in} $(HAMMER_EXTRA_ARGS) --force --obj_dir {obj_dir} syn{suffix}
 
         redo-syn-to-sim{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {syn_out} $(HAMMER_EXTRA_ARGS) -o {sim_syn_in} --obj_dir {obj_dir} syn-to-sim
@@ -368,7 +368,7 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         \t$(HAMMER_EXEC) {env_confs} -p {power_sim_syn_in} -p {power_syn_in} $(HAMMER_EXTRA_ARGS) --power_rundir {power_syn_run_dir} --obj_dir {obj_dir} power{suffix}
 
         redo-par{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} -p {par_in} $(HAMMER_EXTRA_ARGS) --obj_dir {obj_dir} par{suffix}
+        \t$(HAMMER_EXEC) {env_confs} -p {par_in} $(HAMMER_EXTRA_ARGS) --force --obj_dir {obj_dir} par{suffix}
 
         redo-par-to-sim{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {sim_par_in} --obj_dir {obj_dir} par-to-sim
@@ -389,13 +389,13 @@ def build_makefile(driver: HammerDriver, append_error_func: Callable[[str], None
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {drc_in} --obj_dir {obj_dir} par-to-drc
 
         redo-drc{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} -p {drc_in} $(HAMMER_EXTRA_ARGS) --obj_dir {obj_dir} drc{suffix}
+        \t$(HAMMER_EXEC) {env_confs} -p {drc_in} $(HAMMER_EXTRA_ARGS) --force --obj_dir {obj_dir} drc{suffix}
 
         redo-par-to-lvs{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {par_out} $(HAMMER_EXTRA_ARGS) -o {lvs_in} --obj_dir {obj_dir} par-to-lvs
 
         redo-lvs{suffix}:
-        \t$(HAMMER_EXEC) {env_confs} -p {lvs_in} $(HAMMER_EXTRA_ARGS) --obj_dir {obj_dir} lvs{suffix}
+        \t$(HAMMER_EXEC) {env_confs} -p {lvs_in} $(HAMMER_EXTRA_ARGS) --force --obj_dir {obj_dir} lvs{suffix}
 
         redo-syn-to-formal{suffix}:
         \t$(HAMMER_EXEC) {env_confs} -p {syn_out} $(HAMMER_EXTRA_ARGS) -o {formal_syn_in} --obj_dir {obj_dir} syn-to-formal
@@ -868,12 +868,13 @@ def build_airflow_dag(driver: HammerDriver, append_error_func: Callable[[str], N
             # Sub-step flow control from the trigger form. The flags attach only
             # to the chosen stage's tasks (default syn) and never to bridge
             # actions, so a from_step meant for syn can't break par or syn-to-par.
+            # Blocks that the run does not name keep their results.
             _steps_stage = str(_mods.get('steps_stage') or 'syn')
             _is_stage_task = ("-to-" not in action_clean
                               and not action_clean.startswith("hier-")
                               and (action_clean == _steps_stage
                                    or action_clean.startswith(_steps_stage + "-")))
-            if _is_stage_task:
+            if _is_stage_task and context is not None and _module_selected(_task_module(context['task']), _mods):
                 for _flag in ("from_step", "to_step", "only_step"):
                     _val = str(_mods.get(_flag) or "").strip()
                     if _val:

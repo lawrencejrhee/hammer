@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -98,13 +99,15 @@ class TestSkippedStageRefreshesFullConfig:
         assert json.loads((tmp_path / "syn-to-par-out.json").read_text())["par.skip_path_knob"] == 2
         assert f.full("par")["par.skip_path_knob"] == 2
 
-    def test_unchanged_skip_keeps_full_config_mtime(self, tmp_path, capsys) -> None:
+    def test_unchanged_skip_renews_only_the_time_of_full_config(self, tmp_path, capsys) -> None:
         f = Flow(tmp_path, capsys)
         f.run("syn")
         full = tmp_path / "obj" / "syn-rundir" / "syn-output-full.json"
-        before = full.stat().st_mtime_ns
+        before = full.read_bytes()
+        os.utime(full, (0, 0))
         assert "can skip syn" in f.run("syn")
-        assert full.stat().st_mtime_ns == before
+        assert full.stat().st_mtime > 0
+        assert full.read_bytes() == before
 
     def test_skipped_par_refreshes_full_config_for_drc_edit(self, tmp_path, capsys) -> None:
         f = Flow(tmp_path, capsys)

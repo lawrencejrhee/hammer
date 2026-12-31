@@ -16,14 +16,15 @@ import errno
 import functools
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import re
 import stat as stat_mod
 import sys
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set,
-                    Tuple)
+from typing import (AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional,
+                    Sequence, Set, Tuple)
 
 from pydantic import ValidationError
 
@@ -53,6 +54,7 @@ _TMP_RE = re.compile(r"\.tmp\.\d+\.\d+$")
 PATH_SEPARATORS = r"[\s\"'{}\[\]();,=<>|]+"
 _TOKEN_SPLIT_RE = re.compile(PATH_SEPARATORS)
 _MEMO_ATTR = "_fingerprint_memo"
+_TECH_HOOKS_ATTR = "_fingerprint_tech_hooks"
 _UNRESOLVABLE = (AssertionError, ValueError, KeyError, TypeError, ValidationError)
 _BESIDE_DECK_SKIP = (".log", ".json")
 _UNKNOWN = object()
@@ -94,6 +96,13 @@ def make_roots(tech_cache: Optional[str], obj_dir: Optional[str],
     return sorted(pairs, key=lambda p: (-len(p[0]), p[0]))
 
 
+def _work_dir() -> Optional[str]:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
 def path_roots(driver: Any) -> List[Tuple[str, str]]:
     tech_cache = None
     tech = getattr(driver, "tech", None)
@@ -102,11 +111,7 @@ def path_roots(driver: Any) -> List[Tuple[str, str]]:
             tech_cache = tech.cache_dir
         except (ValueError, AttributeError):
             tech_cache = None
-    try:
-        work_dir: Optional[str] = os.getcwd()
-    except OSError:
-        work_dir = None
-    return make_roots(tech_cache, getattr(driver, "obj_dir", None), work_dir=work_dir)
+    return make_roots(tech_cache, getattr(driver, "obj_dir", None), work_dir=_work_dir())
 
 
 def _match(path: str, roots: Roots) -> Optional[str]:
@@ -174,6 +179,12 @@ def _file_line(path: str, roots: Roots) -> str:
         return f"{tok}:sha256={sha256_file(path)}"
     except PermissionError:
         return f"UNREADABLE:{tok}:{st.st_size}:{st.st_mtime_ns // 10**9}"
+
+
+def edited_since(lines: Mapping[str, str], roots: Roots = ()) -> Optional[str]:
+    """A file outside the build folder that is no longer as its line says; the stages themselves write those inside."""
+    return next((path for path, line in lines.items() if not line.startswith("MISSING:") and not _in_obj_dir(line)
+                 and file_line(path, roots) != line), None)
 
 
 def skip_name(name: str) -> bool:
@@ -294,6 +305,259 @@ def path_candidates(text: str) -> List[str]:
     if "/" in text or os.sep in text:
         found += [t for t in _TOKEN_SPLIT_RE.split(text) if t and t != text and os.path.isabs(t)]
     return list(dict.fromkeys(found))
+
+
+UNKNOWN_PART = "\0"
+_DEEPEST = 20
+_LONGEST = 100_000
+_LONGEST_COMMAND = 2000
+_VARIABLE_RE = re.compile(r"(?a)\$(?:::)?env\((\w+)\)|\$\{?(?:::)?(\w+)\}?")
+_TCL_COMMAND_RE = re.compile(r"\[([^\[\]]*)\]")
+_SET_RE = re.compile(r"[\s{]*set\s+(?:::)?(\w+)\s+(\S.*)")
+_OF_FILE = r"(?:[-_]?(?:file(?:name)?|dir|path|name))?"
+_OUTPUT_NAME, _REPORT_NAME = r"out(?:put)?" + _OF_FILE, r"(?:report|log)" + _OF_FILE
+OUTPUT_OPTION, REPORT_OPTION = r"--?(?:o|" + _OUTPUT_NAME + r")", r"--?" + _REPORT_NAME
+# For these programs -o does not name an output.
+NOT_WRITING = ("unzip", "grep", "egrep", "fgrep", "zgrep", "ls")
+COPYING_PROGRAMS = ("cp", "mv", "ln", "install", "rsync", "scp")
+_WRITING_RE = re.compile(
+    r"(?im)(?:^|[;{])[ \t]*(?-i:(?=[a-z]))(?:(?:write|save|report|dump)\w*|(?:def|lef|rc|stream|oasis)_?out)\s"
+    r"(?!\s*=)(?:[^\n;{}]|\{[^\n{}]*\})*|\bredirect\s+(?:-\w+\s+)*\S+|\bopen\s+\S+\s+\"?[wa]\+?\b"
+    r"|(?<!\S)[\d&]?>+&?\s*\S+|(?P<option>\s" + OUTPUT_OPTION + r"\s+\S+)|\b(?:of|" + _OUTPUT_NAME + r")=\S+"
+    r"|(?P<report>(?:\s" + REPORT_OPTION + r"\s+|\b" + _REPORT_NAME + r"=)\S+)"
+    r"|\btar\s+(?:-C\s+\S+\s+)?(?:-?c\w*f|--create\s[^\n;&|]*?--file)[\s=]+\S+"
+    r"|\b(?:tee|touch|zip|zipfile)\s+(?:-\w+\s+)*\S+")
+_READING_OPTION_RE = re.compile(r"(?i)-(?:\w*map\w*|merge)\s+(?:\{[^{}]*\}|\S+)")
+_COPYING_RE = re.compile(r"(?m)((?:(?:^|[;{&|])[ \t]*(?:exec\s+)?(?:" + "|".join(COPYING_PROGRAMS) + r")|"
+                         r"\bfile\s+(?:copy|rename))\s[^\n;{}&|]*?)([^\s;{}&|]+)(?=\s*(?:$|[\n;}&|]))")
+# The name, from the working folder on, of a report, which each run may write anew.
+_REPORT_RE = re.compile(
+    r"(?i)(?=.*(?:\0|\.(?:rpt|rep|txt|[ct]sv|jsonl?|html?|md|pdf|xlsx?|xml|ya?ml|db|sqlite3?|dat))$)(?:.*[/_.-])?"
+    r"(?:(?:reports?|rpts?|logs?|results?|summary|overview|hist(?:ory)?|qor|metrics|stats|html)(?:[/_.-]|$)"
+    r"|out(?:puts?)?/)")
+_SCRIPT_RE = re.compile(r"\bforeach\s+(\w+)\s+(\{[^{}]*\}|\[list\s[^\[\]]*\]|\$\S+)|\bset\s+(?:::)?(\w+)\s+([^\n;]+)"
+                        r"|\b(?:source|read_sdc)\s+([^\n;]+)")
+_INCLUDE_RE = re.compile(r"(?im)^[ \t#%]*include\b[ \t]*([^\n;]+)")
+_TCL_SUFFIXES = (".tcl", ".sdc", ".xdc", ".upf", ".cpf")
+_QUOTED_RE = re.compile(r'"([^"\n]+)"|\{([^{}\n]+)\}')
+_RTL_READS_RE = re.compile(r'(`include|\$readmem[hb])[\s(]*["<]([^">\n]+)[">]')
+_RTL_TASKS = ("`include", "$readmemh", "$readmemb", "$writememh", "$writememb", "$dumpfile", "$fopen")
+
+
+def _expand(text: str, script: str = "./script", variables: Optional[Dict[str, str]] = None) -> str:
+    """text with its variables filled in, one that is not known as '.', and with Tcl's [info script] and [file
+    dirname|join|normalize ...] worked out. A Tcl set command in it adds to variables."""
+    known: Dict[str, str] = {} if variables is None else variables
+
+    def value(match: "re.Match[str]") -> str:
+        env, name = match.groups()
+        return known.get(name or "") or os.environ.get(env or name) or "."
+
+    def command(match: "re.Match[str]") -> str:
+        words = match.group(1).replace('"', " ").split()
+        if words == ["info", "script"]:
+            return script
+        if words[:2] == ["file", "dirname"]:
+            return os.path.dirname(words[-1]) or "."
+        if words[:2] == ["file", "join"]:
+            return "/".join(words[2:])
+        if words[:2] == ["file", "normalize"]:
+            return words[-1]
+        return f" {match.group(1)} "
+
+    parts = re.split(r"([;\n])", text) if known or "$" in text or "set " in text else [text]
+    for i, part in enumerate(parts):
+        if "$" in part:
+            part = _VARIABLE_RE.sub(value, part)
+        for _ in range(min(part.count("["), _DEEPEST)):
+            part = _TCL_COMMAND_RE.sub(command, part)
+        parts[i], found = part, _SET_RE.match(part)
+        if found:
+            known[found.group(1)] = found.group(2).strip('"{} \t')[:_LONGEST]
+    return "".join(parts)
+
+
+def _last_two_parts(path: str) -> str:
+    return os.sep.join(path.split(os.sep)[-2:])
+
+
+def _without_outputs(text: str) -> Tuple[str, List[str]]:
+    """text without the names of the files that its commands write, and these names."""
+    outputs: List[str] = []
+
+    def writing(match: "re.Match[str]") -> str:
+        if match.group("option"):
+            command = re.split(r"[\n;&|]", text[max(match.start() - _LONGEST_COMMAND, 0):match.start()])[-1]
+            if any(os.path.basename(word) in NOT_WRITING for word in command.split()):
+                return match.group()
+        names = _TOKEN_SPLIT_RE.split(_READING_OPTION_RE.sub(" ", match.group()))
+        # The report that a program is told may as well be one that it reads.
+        outputs.extend(name for name in names if not match.group("report") or _REPORT_RE.match(_last_two_parts(name)))
+        return " ".join(["", *_READING_OPTION_RE.findall(match.group()), ""])
+
+    def copying(match: "re.Match[str]") -> str:
+        words = match.group(1).split()
+        if "-t" in words or words[-1].startswith("-") or words[-1] in (*COPYING_PROGRAMS, "copy", "rename"):
+            return match.group()
+        outputs.append(match.group(2).strip("\"'"))
+        return match.group(1)
+
+    return _COPYING_RE.sub(copying, _WRITING_RE.sub(writing, text)), outputs
+
+
+class Handled(NamedTuple):
+    """The files that some code writes and the ones that it reads, by their real paths."""
+    written: AbstractSet[str] = frozenset()
+    read: AbstractSet[str] = frozenset()
+
+
+class NamedFile(NamedTuple):
+    """A file that another file names, the language in which it may name more, or '', and the words that name it."""
+    path: str
+    language: str
+    words: str
+
+
+def script_language(path: str, deck: bool = False) -> str:
+    """'tcl' for a Tcl or SDC file, 'deck', where rule decks are read, for any other one but collateral, else ''."""
+    from hammer.vlsi.pd_store import COLLATERAL_EXTENSIONS
+    if path.lower().endswith(_TCL_SUFFIXES):
+        return "tcl"
+    return "deck" if deck and not path.lower().endswith(COLLATERAL_EXTENSIONS + (".py",)) else ""
+
+
+def _names_in(path: str, language: str) -> List[Tuple[str, List[str], str]]:
+    """(words, names in them, language of what they name) for each place where a script, deck or RTL names files."""
+    try:
+        if not language or not os.path.isfile(path) or os.path.getsize(path) > CONTENT_HASH_LIMIT:
+            return []
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    if b"\0" in data[:1024] or (language == "deck" and data.startswith(b"#!")):
+        return []
+    text = os.fsdecode(data)
+    if language == "rtl":
+        found = dict.fromkeys((name, "rtl" if word == "`include" else "") for word, name in _RTL_READS_RE.findall(text))
+        for match in re.finditer(r'"([^"\s%\\]*[./][^"\s%\\]*)"', text):
+            if not text[max(0, match.start() - 24):match.start()].rstrip("( \t").endswith(_RTL_TASKS):
+                found[(match.group(1), "")] = None
+        return [(name, [_expand(name)], inner) for name, inner in found]
+    text = text.replace("\\\n", " ")
+    variables: Dict[str, str] = {}
+    loops: Dict[str, List[str]] = {}
+    commands: List[Tuple[str, str]] = []
+    for loop, items, name, value, command in _SCRIPT_RE.findall(re.sub(r"(?m)^[ \t]*#.*", "", text)):
+        if loop:
+            loops[loop] = _expand(items.strip("{}[]"), path, variables).split()[:DIR_WALK_CAP]
+        elif name:
+            variables[name] = _expand(value, path, variables).strip('"{} \t')[:_LONGEST]
+        else:
+            used = [n for n in dict.fromkeys(name for _, name in _VARIABLE_RE.findall(command)) if n in loops]
+            for values in itertools.islice(itertools.product(*(loops[n] for n in used)), DIR_WALK_CAP):
+                commands.append((command, _expand(command, path, dict(variables, **dict(zip(used, values))))))
+    commands += [(c, _expand(c, path)) for c in _INCLUDE_RE.findall(text)] if language == "deck" else []
+    named = []
+    for command, full in commands:
+        names = [*_TOKEN_SPLIT_RE.split(full), *("".join(quoted) for quoted in _QUOTED_RE.findall(full))]
+        named.append((" ".join(command.split()), [n for n in names if n and not n.startswith("-")], language))
+    return named
+
+
+class NameLookup:
+    """Finds the files, but no logs, that relative names stand for in some folders and in the stage's run folder, where
+    the tools start. A folder is listed once instead of being asked for every name."""
+
+    def __init__(self, folders: Iterable[Optional[str]], own_rundir: Optional[str] = None,
+                 settings: Optional[Mapping[str, Any]] = None, build_dir: Optional[str] = None) -> None:
+        self.run_dir = os.path.realpath(own_rundir) if own_rundir else None
+        self.folders = [os.path.realpath(f) for f in folders if f] + ([self.run_dir] if self.run_dir else [])
+        self.settings = settings or {}
+        self.own, build = _dir_prefixes(own_rundir), _dir_prefixes(build_dir)
+        self._built = self.own + (() if any((f + os.sep).startswith(build) for f in self.folders[:1]) else build)
+        self._entries: Dict[str, Set[str]] = {}
+
+    def file(self, name: str, folder: str) -> Optional[str]:
+        first = name.split("/", 1)[0]
+        if first not in ("", ".", ".."):
+            if folder not in self._entries:
+                try:
+                    self._entries[folder] = set(os.listdir(folder))
+                except OSError:
+                    self._entries[folder] = set()
+            if first not in self._entries[folder]:
+                return None
+        path = os.path.normpath(os.path.join(folder, name))
+        return path if os.path.isfile(path) and not name.endswith(".log") else None
+
+    def is_built(self, path: str) -> bool:
+        """Whether a path leads into the run folder, or into a build folder that is not that of the whole project."""
+        return (os.path.realpath(path) + os.sep).startswith(self._built)
+
+    def is_report(self, path: str) -> bool:
+        """Whether a file is a report by its name, from the working folder on or else with the folder it is in."""
+        top = self.folders[0] + os.sep if self.folders else ""
+        return _REPORT_RE.match(path[len(top):] if top and path.startswith(top) else _last_two_parts(path)) is not None
+
+    def names(self, text: str, variables: Optional[Dict[str, str]] = None) -> Tuple[Set[str], Set[str]]:
+        """The words of a setting or of a text in hook code that may name a file it reads, and the files that commands
+        in it write. variables are those that Tcl commands in earlier texts set."""
+        full, outputs = _expand(text, variables=variables), []
+        if "/" not in full and "." not in full:
+            return set(), set()
+        if re.search(r"[\s=]", full):
+            full, outputs = _without_outputs(full)
+        words = {word for word in (text, full, *_TOKEN_SPLIT_RE.split(full)) if "/" in word or "." in word}
+        known = [name for name in outputs if self.run_dir and UNKNOWN_PART not in name]
+        return words - set(outputs), {os.path.join(str(self.run_dir), name) for name in known}
+
+    def files(self, text: str) -> List[Tuple[str, str]]:
+        """(file, folder it was found from) for the relative names in a setting and for the names that an environment
+        variable completes."""
+        found = []
+        for name in sorted(self.names(text)[0]):
+            folders = self.folders if not os.path.isabs(name) else [] if name in text else self.folders[:1]
+            found += [(self.file(name, folder), folder) for folder in folders]
+        return [(path, folder) for path, folder in found if path is not None]
+
+    def files_of_code(self, names: Iterable[str], near: Iterable[str]) -> Set[str]:
+        """The files that names in hook code stand for in the folders and in those near the code. A name counts from
+        what follows its UNKNOWN_PART."""
+        known = {name.rpartition(UNKNOWN_PART)[2].lstrip("/") if UNKNOWN_PART in name else name for name in names}
+        found = {self.file(name, folder) for name in known if name for folder in (*self.folders, *near)}
+        return {path for path in found if path is not None}
+
+    def behind(self, files: Iterable[Tuple[str, str]], include_dirs: Sequence[str] = ()) -> List[NamedFile]:
+        """The files that the given (file, language) pairs name and the ones that those name in turn, without the files
+        in the stage's own run folder."""
+        todo = list(dict.fromkeys(files))
+        seen = {os.path.realpath(path) for path, _ in todo}
+        found: List[NamedFile] = []
+        while todo and len(found) < DIR_WALK_CAP:
+            path, language = todo.pop(0)
+            folders = [os.path.dirname(path), *self.folders, *(include_dirs if language == "rtl" else ())]
+            for words, names, inner in _names_in(path, language):
+                for hit in (self.file(name, folder) for name in names for folder in folders):
+                    real = os.path.realpath(hit) if hit is not None else ""
+                    if hit is not None and real not in seen and not real.startswith(self.own):
+                        seen.add(real)
+                        found.append(NamedFile(hit, inner, words))
+                        todo.append((hit, inner))
+        return found
+
+
+def named_line(named: NamedFile, line: str) -> str:
+    """The line of a file that another file names: the words that name it and its content, so that a partner's pulled
+    copy of the design gives the same one. line is its file_line."""
+    if ":sha256=" in line:
+        return f"{named.words}:{line.rpartition(':sha256=')[2]}"
+    try:
+        st = os.stat(named.path)
+        small = st.st_size <= CONTENT_HASH_LIMIT
+        return f"{named.words}:{sha256_file(named.path) if small else (st.st_size, int(st.st_mtime))}"
+    except OSError:
+        return f"{named.words}:{line}"
 
 
 def tool_packages(stage_tag: str) -> List[str]:
@@ -426,12 +690,30 @@ def _ilm_dirs(value: Any) -> List[str]:
 
 def _config_entries(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str],
                     rtl_set: Optional[Iterable[str]], memo: Dict[str, str], own_rundir: Optional[str],
-                    upstream_only: bool) -> Iterator[Tuple[str, str]]:
+                    upstream_only: bool, by_hooks: Handled = Handled(),
+                    by_tool: Handled = Handled()) -> Iterator[Tuple[str, str]]:
     suffixes = collateral_suffixes()
     rtl = {_norm(p) for p in (_string_list(db.get(RTL_KEY)) if rtl_set is None else rtl_set)}
     own_prefixes = _dir_prefixes(own_rundir) if stage_tag else ()
     skip_tools = unselected_tool_prefixes(db, stage_tag) if stage_tag else ()
     control = run_control_keys(db)
+    lookup = NameLookup([_work_dir()], own_rundir if stage_tag else None)
+
+    handled = Handled(by_hooks.written | by_tool.written, by_hooks.read | by_tool.read)
+
+    def named(text: str, base: str) -> Iterator[Tuple[str, str]]:
+        """(path, scope of its line) for the files a string names. A relative name counts for the stage alone when it
+        leads there from the stage's run folder or into the build dir, which other stages write. A file that hook code
+        writes, or the stage's tool one of the stage's own settings, counts only by an absolute name and when that code
+        reads it too, and a report by a relative name only when the code reads it."""
+        written, read = handled if base == stage_tag else by_hooks
+        yield from ((path, base) for path in path_candidates(text) if os.path.realpath(path) not in written - read)
+        for path, folder in lookup.files(text):
+            real = os.path.realpath(path)
+            if real not in written and (real in read or not lookup.is_report(real)):
+                local = folder == lookup.run_dir or (tokenize(path, roots) or "").startswith("<OBJ_DIR>/")
+                yield path, stage_tag if stage_tag and local else base
+
     for key, value in db.items():
         if skip_key(key) or key in control or (upstream_only and not key.startswith(f"{stage_tag}.inputs.")):
             continue
@@ -443,7 +725,7 @@ def _config_entries(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str],
             base = "lvs" if spice else own
             if stage_tag is not None and base not in (GLOBAL_SCOPE, stage_tag):
                 continue
-            for path in path_candidates(text):
+            for path, base in named(text, base):
                 norm = _norm(path)
                 if norm in rtl or (own_prefixes and base == stage_tag and norm.startswith(own_prefixes)):
                     continue
@@ -462,7 +744,8 @@ def _config_entries(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str],
 def config_lines(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str] = None,
                  rtl_set: Optional[Iterable[str]] = None, memo: Optional[Dict[str, str]] = None,
                  own_rundir: Optional[str] = None,
-                 rtl_include_dirs: Sequence[str] = ()) -> Dict[str, List[str]]:
+                 rtl_include_dirs: Sequence[str] = (), by_hooks: Handled = Handled(),
+                 by_tool: Handled = Handled()) -> Dict[str, List[str]]:
     """Lines for the files the flattened config names, keyed by scope.
 
     Scopes are 'vlsi' (keys no stage owns), each stage tag (its dotted keys, and for 'lvs' every
@@ -470,7 +753,8 @@ def config_lines(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str] = No
     '<tag>.inputs.*'). With stage_tag set, only 'vlsi', that tag and its upstream are computed,
     and files under own_rundir stay out of the stage's own scopes. rtl_set defaults to
     synthesis.inputs.input_files; include_dir_lines of rtl_include_dirs go to 'vlsi' for an RTL
-    byte hash that cannot follow `include.
+    byte hash that cannot follow `include. by_hooks and by_tool are the files that hook code and the
+    code of the stage's own tool handle.
     """
     if stage_tag is not None and stage_tag not in OWNED_STAGE_TAGS:
         raise ValueError(f"Unknown stage tag {stage_tag!r}. Expected one of {OWNED_STAGE_TAGS}.")
@@ -479,7 +763,7 @@ def config_lines(db: Dict[str, Any], roots: Roots, stage_tag: Optional[str] = No
     for tag in (OWNED_STAGE_TAGS if stage_tag is None else (stage_tag,)):
         found[tag] = set()
         found[upstream_scope(tag)] = set()
-    for scope, line in _config_entries(db, roots, stage_tag, rtl_set, memo, own_rundir, False):
+    for scope, line in _config_entries(db, roots, stage_tag, rtl_set, memo, own_rundir, False, by_hooks, by_tool):
         found[scope].add(line)
     found[GLOBAL_SCOPE].update(include_dir_lines(rtl_include_dirs, roots, memo))
     return {scope: sorted(lines) for scope, lines in found.items()}
@@ -495,6 +779,54 @@ def upstream_lines(db: Dict[str, Any], roots: Roots, stage_tag: str,
     memo = {} if memo is None else memo
     return sorted({line for _, line in _config_entries(db, roots, stage_tag, rtl_set, memo,
                                                          own_rundir, True)})
+
+
+def followed_lines(db: Dict[str, Any], tech: Any, stage_tag: str, config: Mapping[str, List[str]],
+                   decks: Mapping[str, List[str]], readers: Mapping[str, List[str]], scopes: Mapping[str, List[str]],
+                   roots: Roots, memo: Dict[str, str], own_rundir: Optional[str]) -> Dict[str, List[str]]:
+    """Lines for the files that the scripts, rule decks and RTL of a stage name, and for those that these name in turn,
+    as far as scopes has none for them.
+
+    'vlsi' gets what the scripts of settings that no stage owns name, seen from the folder where the command is typed,
+    so that every action finds the same. The stage gets the rest: what its own scripts and the rule decks of DRC or
+    LVS name, what is found from its run folder, and what the RTL it reads loads with $readmemh or $readmemb. A file
+    that the RTL includes counts when the RTL's fingerprint is a byte hash, which does not cover it.
+    """
+    paths = {line: path for path, line in memo.items()}
+    signoff = stage_tag in ("drc", "lvs")
+
+    def scripts(lines: Iterable[str], as_decks: bool = False) -> List[Tuple[str, str]]:
+        return [(paths[line], script_language(paths[line], as_decks)) for line in sorted(lines) if line in paths]
+
+    def lines_of(files: Iterable[NamedFile], known: Set[str], shared: bool = False) -> Set[str]:
+        found = [(file, _candidate_line(file.path, roots, memo, ())) for file in files]
+        return {named_line(file, line) for file, line in found
+                if line is not None and line not in known and not (shared and _in_obj_dir(line))}
+
+    everywhere = set(scopes[GLOBAL_SCOPE])
+    settings = everywhere & set(config[GLOBAL_SCOPE])
+    shared = NameLookup([_work_dir()]).behind(scripts(line for line in settings if not _in_obj_dir(line)))
+    shared_lines = lines_of(shared, everywhere, shared=True)
+
+    lookup = NameLookup([_work_dir()], own_rundir)
+    main_decks = set(decks[stage_tag]) & set(decks[NARROWED_SCOPE]) if signoff else set()
+    read = set(readers.get(stage_tag, [])) & {memo.get(value) for value in db.values() if isinstance(value, str)}
+    starts = scripts(settings | set(config[stage_tag]) | main_decks | read, as_decks=signoff)
+    text = getattr(getattr(tech, "config", None), f"additional_{stage_tag}_text", None) if signoff else None
+    named: List[str] = []
+    if isinstance(text, str) and db.get(f"{stage_tag}.inputs.additional_{stage_tag}_text_mode") != "manual":
+        named = path_candidates(text) + [path for path, _ in lookup.files(text)]
+        starts += [(path, script_language(path, deck=True)) for path in named]
+    rtl = [_norm(path) for path in _string_list(db.get(RTL_KEY))]
+    inputs = [path for key in db if key.startswith(f"{stage_tag}.inputs.") for path in _string_list(db[key])]
+    if set(rtl) & {_norm(path) for path in inputs}:
+        starts += [(path, "rtl") for path in rtl]
+    byte_hash = str(db.get("vlsi.rtl_fingerprint_sha256")).startswith("bytes:")
+    found = lookup.behind(starts, [_norm(path) for path in _string_list(db.get("synthesis.inputs.include_dirs"))])
+    known = {line for lines in scopes.values() for line in lines}
+    lines = lines_of([file for file in found if byte_hash or file.language != "rtl"], known) - shared_lines
+    lines |= {line for line in (_candidate_line(path, roots, memo, ()) for path in named) if line is not None} - known
+    return {GLOBAL_SCOPE: sorted(shared_lines), stage_tag: sorted(lines)}
 
 
 def merge_scopes(*parts: Mapping[str, Iterable[str]]) -> Dict[str, List[str]]:
@@ -652,7 +984,8 @@ def deck_lines(tech: Any, db: Dict[str, Any], stage_tag: Optional[str] = None, r
     """Lines for the selected tools' rule decks and the tech gds map, keyed by scope.
 
     DRC decks go to 'drc', and also to 'lvs' when netgen LVS loads the DRC deck as its magic tech
-    file (drc.magic.rcfile unset); LVS decks go to 'lvs'. Each deck brings the files beside it,
+    file (drc.magic.rcfile unset); LVS decks go to 'lvs', but Calibre LVS makes the ones in the tech
+    cache from the technology's lvs_deck_sources, which count instead. Each deck brings the files beside it,
     magic DRC brings the files beside its rcfile, and the tech's additional DRC or LVS text brings
     the absolute paths inside it. The tech gds map goes to 'par' unless par.inputs.gds_map_mode
     is manual or empty. 'vlsi.narrowed' holds the deck files themselves, for merge_scopes to drop
@@ -670,6 +1003,11 @@ def deck_lines(tech: Any, db: Dict[str, Any], stage_tag: Optional[str] = None, r
     decks = {"drc": _decks(tech, "drc", (drc_tool,)), "lvs": _decks(tech, "lvs", (lvs_tool,))}
     if lvs_tool == "netgen" and not db.get("drc.magic.rcfile"):
         decks["lvs"] += _decks(tech, "drc", (drc_tool, str(db.get("vlsi.core.drc_tool") or "")))
+    tech_name = str(db.get("vlsi.core.technology") or "").split(".")[-1]
+    sources = [path for path in _string_list(db.get(f"technology.{tech_name}.lvs_deck_sources")) if path]
+    if lvs_tool == "calibre" and sources:
+        decks["lvs"] = [deck for deck in decks["lvs"] if os.path.dirname(deck[1] or "") != tech.cache_dir]
+        decks["lvs"] += [(path, path) for path in sources]
     found[NARROWED_SCOPE].update(file_line(path, roots, memo)
                                  for scope_decks in decks.values() for _, path in scope_decks if path is not None)
     for scope in ("drc", "lvs"):
@@ -736,6 +1074,7 @@ _READERS: Tuple[Reader, ...] = (
     Reader("synthesis", ("genus", "innovus_plus"), (ILM_OUTPUT_KEY,)),
     Reader("par", ("innovus", "mockpar", "openroad"), (ILM_OUTPUT_KEY,)),
     Reader("timing", ("tempus",), (ILM_OUTPUT_KEY,)),
+    Reader("formal", ("conformal",), ("synthesis.inputs.defines", "synthesis.inputs.include_dirs")),
 )
 
 _DIR_INPUTS: Tuple[DirInput, ...] = (
@@ -803,6 +1142,18 @@ def reader_lines(db: Dict[str, Any], stage_tag: Optional[str] = None, roots: Roo
         for d in dir_input_paths(db, stage):
             lines.update(_walk_lines(d, roots, memo))
     return {stage: sorted(lines) for stage, lines in found.items()}
+
+
+def other_stage_key_lines(db: Dict[str, Any], names: Iterable[str], stage_tag: str, roots: Roots = (),
+                          memo: Optional[Dict[str, str]] = None, own_rundir: Optional[str] = None) -> List[str]:
+    """Lines for the set keys among names that another stage owns, and for the files their values name, under the
+    rules of the stage's own keys."""
+    control = run_control_keys(db)
+    keys = [k for k in names if k in db and owner(k) not in (GLOBAL_SCOPE, stage_tag)
+            and not skip_key(k) and k not in control]
+    files = _config_entries({f"{stage_tag}.{k}": db[k] for k in keys}, roots, stage_tag,
+                            _string_list(db.get(RTL_KEY)), {} if memo is None else memo, own_rundir, False)
+    return sorted({_key_line(k, db, roots) for k in keys} | {line for _, line in files})
 
 
 def _sky130_lvs_primitives(func: Callable[..., Any], setting: Callable[[str], Any]) -> List[str]:
@@ -878,6 +1229,143 @@ def _computing(what: str) -> Iterator[None]:
         raise FingerprintError(f"{what}: {type(e).__name__}: {e}") from e
 
 
+# Variables that say who or where somebody is, or that only steer a run.
+_PERSONAL_ENV_RE = re.compile(
+    r"_|SHLVL|HOME|USER|LOGNAME|GROUP|MAIL|PWD|OLDPWD|SHELL|PATH|PYTHONPATH|VIRTUAL_ENV|HOST|HOSTNAME|REMOTEHOST|"
+    r"TMP|TMPDIR|DISPLAY|TERM|LANG|LANGUAGE|LD_LIBRARY_PATH|MAKEFLAGS|MAKELEVEL|MAKEFILES|MFLAGS|MAKE_TERM(OUT|ERR)|"
+    r"JOB_ID|.*(LICENSE|_LIC_).*|.*(TOKEN|PASSWORD|SECRET)|"
+    r"(LC|HAMMER|SLEDGE\w*|AIRFLOW|SLURM|LSB|LSF|PBS|SGE|SSH|XDG|CONDA)_.*")
+_ENV_READ_RE = re.compile(rb"env[(\s\"'{]+(\w+)")
+_DECK_ENV_RES = (re.compile(rb"\$\{?(\w+)"), re.compile(rb"ENV(?:\[|\.fetch\()\s*[\"'](\w+)"),
+                 re.compile(rb"(?i)VARIABLE\s+\"?(\w+)\"?\s+ENVIRONMENT"))
+_CODE_ENV_KEY = rb"(?:\.copy\(\))?(?:\[|\.(?:get|pop|setdefault)\()\s*[\"']"
+_CODE_ENV_RES = (re.compile(rb"environ" + _CODE_ENV_KEY + rb"(\w+)[\"'](?!\s*\]\s*=[^=])"),
+                 re.compile(rb"[\"'](\w+)[\"']\s+(?:not\s+)?in\s+(?:\w+\.)?environ\b"),
+                 re.compile(rb"\$\{?([A-Z][A-Z0-9_]*)"))
+_CODE_ENV_USE_RE = re.compile(rb"environ as |getenv\(\s*[^\s\"']|expandvars|(?<!import )(?<!in )(?<!in os\.)environ\b"
+                              rb"(?!\.update|" + _CODE_ENV_KEY + rb")")
+_CODE_ENV_WORD_RE = re.compile(rb"[\"']([A-Z][A-Z0-9_]*)[\"']|\$\{?([A-Z][A-Z0-9_]*)")
+_WHOLE_ENV_RE = re.compile(rb"(?<![^\s\"'{>])\$(?:::)?env\((\w+)\)(?![^\s\"'};\]])")
+_DECK_WRITE_RE = re.compile(rb"(?i)\b(?:database|report|directory)[\s(\"']+\$\{?(\w+)")
+_TCL_WRITE_RE = re.compile(
+    rb"(?im)(?:^|[;{\"'])[ \t]*(?:(?:write|save|report|dump)\w*|(?:def|lef|rc|stream|oasis)_?out)\s"
+    rb"(?:[^\n;{}]|\{[^\n{}]*\})*|\bredirect\s+(?:-\w+\s+)*\S+|\bopen\s+\S+\s+\"?[wa]\+?\b|>+\s*\S+"
+    rb"|\s-(?:o|(?:out(?:put)?|report|log)(?:_?(?:file|dir))?)\s+\S+")
+_TCL_INPUT_RE = re.compile(rb"(?i)-(?:\w*map\w*|merge)\s+(?:\{[^{}]*\}|\S+)")
+_TCL_SET_RE = re.compile(rb"\bset\s+(\w+)\s+(?:[\"{]?(\$(?:::)?env\(\w+\))[\"}]?[ \t]*(?=$|[;\n}]))?")
+_CODE_ENV_VALUE = rb"[\w.]*env(?:iron)?(?:\.\w+)?[(\[]\s*[\"'](\w+)[\"'](?:\]|[^()\n]*\))"
+_CODE_WRITE_RE = re.compile(rb"\bopen\(\s*(?:" + _CODE_ENV_VALUE + rb"|(\w+)),\s*(?:mode\s*=\s*)?[\"'][wax]")
+_CODE_SET_RE = re.compile(rb"(?m)^[ \t]*(\w+)[ \t]*(?::[^=\n]*)?=(?:[ \t]*" + _CODE_ENV_VALUE +
+                          rb"[ \t]*(?:or\b.*|#.*)?$)?")
+
+
+class EnvReads:
+    """The environment variables that texts and files read, names the ones that are set."""
+
+    def __init__(self) -> None:
+        self.names: Set[str] = set()
+        self.unset: Set[str] = set()
+        self.files: Set[str] = set()
+        self.written: Set[str] = set()
+
+    def text(self, text: bytes, deck: bool = False, code: bool = False, files: bool = True) -> None:
+        """Adds what Tcl or SDC reads, with deck also a rule deck in another language and with code also Python. Where
+        Python works out a name or hands the environment on, each of its words in capitals counts as a name. Without
+        files the values alone count, not the files that they name."""
+        regexes = [_ENV_READ_RE, *(_DECK_ENV_RES if deck else ()), *(_CODE_ENV_RES if code else ())]
+        if code and _CODE_ENV_USE_RE.search(text):
+            regexes.append(_CODE_ENV_WORD_RE)
+        found = {match[match.lastindex or 1].decode() for regex in regexes for match in regex.finditer(text)}
+        self.unset |= found.difference(os.environ)
+        found.intersection_update(os.environ)
+        self.names |= found
+        if found and files:
+            self.files |= found
+            self.written |= {name.decode() for name in self._written(text, deck, code)}
+
+    @staticmethod
+    def _written(text: bytes, deck: bool, code: bool) -> Iterator[bytes]:
+        """The variables that are, as they are, the name of a file that a text writes."""
+        if deck:
+            yield from _DECK_WRITE_RE.findall(text)
+        for function in re.split(rb"(?m)^[ \t]*def ", text) if code else ():
+            held = dict(_CODE_SET_RE.findall(function))
+            yield from (name or held.get(variable, b"") for name, variable in _CODE_WRITE_RE.findall(function))
+        for variable, value in dict(_TCL_SET_RE.findall(text)).items():
+            if value:
+                text = re.sub(rb"\$\{?" + variable + rb"\b\}?", lambda _: value, text)
+        for line in text.splitlines():
+            for match in _TCL_WRITE_RE.finditer(line) if b"env(" in line else ():
+                yield from _WHOLE_ENV_RE.findall(_TCL_INPUT_RE.sub(b" ", match.group()))
+
+    def file(self, path: str, signoff: bool) -> None:
+        """Adds what a Tcl, SDC or Python file reads, and for DRC and LVS any other file that can be a rule deck."""
+        from hammer.vlsi.pd_store import COLLATERAL_EXTENSIONS
+        name = path.lower()
+        deck = not name.endswith((".tcl", ".sdc", ".xdc", ".upf", ".cpf", ".py"))
+        if deck and (not signoff or name.endswith(COLLATERAL_EXTENSIONS)) and not name.endswith((".sh", ".csh")):
+            return
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > CONTENT_HASH_LIMIT:
+                return
+            with open(path, "rb") as f:
+                text = f.read(1024)
+                if b"\0" in text:
+                    return
+                text += f.read()
+        except OSError:
+            return
+        self.text(text, deck, name.endswith(".py"))
+
+    def all_names(self) -> List[str]:
+        """The variables, also the ones that are not set, without those that say who or where somebody is."""
+        return sorted(name for name in self.names | self.unset if not _PERSONAL_ENV_RE.fullmatch(name))
+
+    def lines(self, signoff: bool, roots: Roots, memo: Optional[Dict[str, str]],
+              own_rundir: Optional[str]) -> List[str]:
+        """The value of each variable and the files that it names from the cwd or from the stage's run folder, with the
+        variables that those read. Files in the run folder itself, files that are written, and variables that say who or
+        where somebody is give no line, so two people with the same project get the same lines."""
+        own = _dir_prefixes(own_rundir)
+        done: Set[str] = set()
+        found: Set[str] = set()
+        while self.names - done:
+            name = min(self.names - done)
+            done.add(name)
+            if _PERSONAL_ENV_RE.fullmatch(name):
+                continue
+            value = os.environ[name]
+            found.add(f"env|{name}={tokenize_value(value, roots)}")
+            for part in {value, *re.split(r"[\s:,;]+", value)} if name in self.files - self.written else ():
+                for path in {part, os.path.join(own_rundir or "", part)}:
+                    if os.path.isfile(path) and not path.endswith(".log") and not _norm(path).startswith(own):
+                        found.add(file_line(_norm(path), roots, memo))
+                        self.file(path, signoff)
+        return sorted(found)
+
+
+def script_env_lines(db: Dict[str, Any], tech: Any, stage_tag: str, scopes: Mapping[str, Iterable[str]],
+                     config: Mapping[str, Iterable[str]], decks: Mapping[str, Iterable[str]], roots: Roots,
+                     memo: Dict[str, str], own_rundir: Optional[str]) -> List[str]:
+    """Lines for the environment variables that the settings, scripts and rule decks of a stage read. They belong to the
+    stage alone, because the action of another stage can have another environment."""
+    signoff = stage_tag in ("drc", "lvs")
+    mine = set(scopes[stage_tag])
+    other_decks = set(decks[NARROWED_SCOPE]) - mine
+    libraries = set(scopes[GLOBAL_SCOPE]) - set(config[GLOBAL_SCOPE]) - mine
+    reads = EnvReads()
+    for key, value in db.items():
+        if owner(key) in (GLOBAL_SCOPE, stage_tag):
+            reads.text("\n".join(text for text, _ in _strings(value, False)).encode("utf-8", "surrogatepass"))
+    rules = getattr(getattr(tech, "config", None), f"additional_{stage_tag}_text", None)
+    if isinstance(rules, str):
+        reads.text(rules.encode("utf-8", "surrogatepass"), deck=True)
+    for path, line in memo.items():
+        if line not in other_decks and not line.startswith("<HAMMER>/"):
+            reads.file(path, signoff and line not in libraries)
+    return reads.lines(signoff, roots, memo, own_rundir)
+
+
 def _own_rundir(driver: Any, cli: Any, stage_tag: str) -> Optional[str]:
     name = _ACTION_NAMES[stage_tag]
     chosen = getattr(cli, f"{name}_rundir", None) if cli is not None else None
@@ -885,6 +1373,35 @@ def _own_rundir(driver: Any, cli: Any, stage_tag: str) -> Optional[str]:
         return chosen
     obj_dir = getattr(driver, "obj_dir", None)
     return os.path.join(obj_dir, f"{name}-rundir") if obj_dir else None
+
+
+def _ask_tech_hooks(driver: Any, getter: str, tool: str) -> List[Any]:
+    """What the technology's hook getter gives when the tool's defaults are in the database, as they are once the tool
+    is loaded; tech_hooks hands the same list to the run."""
+    from hammer.vlsi.hammer_vlsi_impl import load_tool
+    database = driver.database
+    before = database.tools
+    not_loaded: Optional[Exception] = None
+    if tool:
+        try:
+            configs, types = load_tool(tool).get_config()
+            database.update_tools(before + configs, types)
+        except Exception as e:
+            not_loaded = e
+    try:
+        hooks = list(getattr(driver.tech, getter)(tool.split(".")[-1]) or [])
+    except Exception as e:
+        raise not_loaded or e
+    finally:
+        database.update_tools(before, [])
+    setattr(driver, _TECH_HOOKS_ATTR, {getter: hooks})
+    return hooks
+
+
+def tech_hooks(driver: Any, getter: str, tool_name: str) -> List[Any]:
+    """The technology's hooks for a run: the ones the fingerprints of this action were computed from, if any."""
+    asked = getattr(driver, _TECH_HOOKS_ATTR, {})
+    return asked[getter] if getter in asked else getattr(driver.tech, getter)(tool_name)
 
 
 def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optional[Iterable[Any]] = None,
@@ -901,8 +1418,14 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
     with _computing("the configuration"):
         roots = path_roots(driver)
         db = json.loads(driver.database.get_database_json())
+    with _computing("files that hook code writes"):
+        by_hooks = code_fingerprints.files_handled(driver, cli)
+    with _computing(f"{tag}.tool_fingerprint_sha256 ({db.get(f'vlsi.core.{tag}_tool')})"):
+        tool_files, by_tool = code_fingerprints.files_in_tool(driver, cli, tag, roots, memo)
     with _computing("files the config names"):
-        config = config_lines(db, roots, tag, memo=memo, own_rundir=own_rundir, rtl_include_dirs=rtl_include_dirs)
+        config = config_lines(db, roots, tag, memo=memo, own_rundir=own_rundir, rtl_include_dirs=rtl_include_dirs,
+                              by_hooks=by_hooks, by_tool=by_tool)
+        config[tag] = sorted({*config[tag], *tool_files})
     with _computing("library files"):
         libraries = library_lines(tech, roots, memo, tag)
     with _computing("rule decks"):
@@ -915,13 +1438,21 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
     tool = tool if isinstance(tool, str) else ""
     getter = f"get_tech_{_ACTION_NAMES[tag]}_hooks"
     with _computing(f"{type(tech).__name__}.{getter}"):
-        tech_hooks = list(getattr(tech, getter)(tool.split(".")[-1]) or [])
+        tech_hooks = _ask_tech_hooks(driver, getter, tool)
     user_hooks = list(extra_hooks or [])
+    with _computing(f"{tag}.tool_fingerprint_sha256 ({tool or 'no tool'})"):
+        names = code_fingerprints.names_in_tool(tool, db) if tool else set()
     with _computing(f"settings and directories the {tag} tool reads"):
         readers = reader_lines(db, tag, roots, memo, own_rundir)
+        others = other_stage_key_lines(db, names, tag, roots, memo, own_rundir)
+        # A helper may list the inputs of every stage, which are results of others and not what this one reads.
+        readers[tag] = sorted({*readers[tag], *(line for line in others if not _in_obj_dir(line))})
     with _computing("files hook steps read"):
         hook_inputs = hook_input_lines(driver, {tag: tech_hooks + user_hooks}, roots, memo)
     scopes = merge_scopes(config, libraries, decks, readers, hook_inputs)
+    with _computing("files that scripts, rule decks and RTL name"):
+        scopes = merge_scopes(scopes, followed_lines(db, tech, tag, config, decks, readers, scopes, roots, memo,
+                                                     own_rundir))
     out = {
         "vlsi.collateral_fingerprint_sha256": digest_lines(scopes.get(GLOBAL_SCOPE, [])),
         "vlsi.tech_fingerprint_sha256": tech_fp,
@@ -929,6 +1460,10 @@ def stage_fingerprints(driver: Any, cli: Any, stage_tag: str, extra_hooks: Optio
         f"{tag}.collateral_fingerprint_sha256": digest_lines(scopes.get(tag, [])),
         f"{tag}.upstream_fingerprint_sha256": digest_lines(scopes.get(upstream_scope(tag), [])),
     }
+    with _computing("environment variables that settings and scripts read"):
+        env = script_env_lines(db, tech, tag, scopes, config, decks, roots, memo, own_rundir)
+        scopes[tag] = sorted({*scopes[tag], *env})
+        out[f"{tag}.collateral_fingerprint_sha256"] = digest_lines(scopes[tag])
     with _computing(f"{tag}.tool_fingerprint_sha256 ({tool or 'no tool'})"):
         out[f"{tag}.tool_fingerprint_sha256"] = code_fingerprints.tool_fingerprint(tool or None)
     with _computing(f"{tag}.hooks_fingerprint_sha256"):

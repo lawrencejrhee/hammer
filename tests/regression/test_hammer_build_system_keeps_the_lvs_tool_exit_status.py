@@ -78,4 +78,4 @@ def test_hammer_lvs_exits_0_and_writes_its_outputs_whatever_the_report_says(tmp_
 
 def test_make_lvs_still_fails_on_an_incorrect_report(tmp_path) -> None:
     assert _lvs(tmp_path, "make", "--force") == 1
-    assert not (tmp_path / "obj" / "lvs-rundir" / "lvs-output.json").exists()
+    assert not (tmp_path / "lvs-out.json").exists()

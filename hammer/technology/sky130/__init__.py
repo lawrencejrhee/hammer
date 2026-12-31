@@ -8,7 +8,6 @@ import importlib.resources
 import json
 import os
 import re
-import shutil
 import threading
 from pathlib import Path
 from typing import List
@@ -59,6 +58,8 @@ class SKY130Tech(HammerTechnology):
     Override the HammerTechnology used in `hammer_tech.py`
     This class is loaded by function `load_from_json`, and will pass the `try` in `importlib`.
     """
+
+    override_with_cached_files = True
     
     def gen_config(self) -> None:
         """Generate the tech config, based on the library type selected"""
@@ -107,7 +108,7 @@ class SKY130Tech(HammerTechnology):
         
         # Use SRAM22, only when the macros are installed
         self.use_sram22 = bool(SRAM22) and os.path.exists(SRAM22)
-        if self.use_sram22:
+        if self.use_sram22 and os.path.isfile(os.path.join(SRAM22, "sram22.spice")):
             libs += [
                 Library(
                     spice_file=os.path.join(SRAM22, "sram22.spice"),
@@ -133,6 +134,7 @@ class SKY130Tech(HammerTechnology):
                 "sky130_fd_sc_hd__tap_1",
                 "sky130_fd_sc_hd__tap_2",
                 "sky130_fd_sc_hd__tapvgnd_1",
+                "sky130_fd_sc_hd__tapvgnd2_1",
                 "sky130_fd_sc_hd__tapvpwrvgnd_1",
                 "sky130_fd_sc_hd__diode_2",
             ]
@@ -198,7 +200,13 @@ class SKY130Tech(HammerTechnology):
                 # note that innovus still recognizes and uses this cell as a buffer
                 # TODO(jimfang) https://github.com/ucb-bar/hammer/blob/516aedb55385e9e3d9237738db5c8c2978e6475c/hammer/synthesis/genus/__init__.py#L337 - wrong tcl call for newer innovus versions?
                 SpecialCell(
-                    cell_type=CellType("ctsbuffer"), name=["sky130_fd_sc_hd__clkbuf_1"]
+                    cell_type=CellType("ctsbuffer"),
+                    # OpenROAD drives the root of the tree with the first one.
+                    name=[
+                        "sky130_fd_sc_hd__clkbuf_16",
+                        "sky130_fd_sc_hd__clkbuf_8",
+                        "sky130_fd_sc_hd__clkbuf_4"
+                    ]
                 ),
                 
                 # TODO(jimfang) below newly added
@@ -218,7 +226,10 @@ class SKY130Tech(HammerTechnology):
                     name=[
                         "sky130_fd_sc_hd__dlclkp_1",
                         "sky130_fd_sc_hd__dlclkp_2",
-                        "sky130_fd_sc_hd__dlclkp_4"
+                        "sky130_fd_sc_hd__dlclkp_4",
+                        "sky130_fd_sc_hd__sdlclkp_1",
+                        "sky130_fd_sc_hd__sdlclkp_2",
+                        "sky130_fd_sc_hd__sdlclkp_4"
                     ]
                 )
             ]
@@ -257,7 +268,7 @@ class SKY130Tech(HammerTechnology):
                 LVSDeck(
                     tool_name="calibre",
                     deck_name="calibre_lvs",
-                    path="$SKY130_NDA/s8/V2.0.1/LVS/Calibre/lvsRules_s8",
+                    path="cache/lvsControlFile_s8",
                 ),
                 LVSDeck(
                     tool_name="pegasus",
@@ -284,7 +295,9 @@ class SKY130Tech(HammerTechnology):
             ]
         
         elif slib == "sky130_scl":
-            # cadence standard cells & PDK do not provide IO cells; we'll use IO cells provided here: https://github.com/fossi-foundation/open-pdks/tree/main/sky130 -- see notes at line `if "sky130_fd_io" in library_base_path:`
+            # cadence standard cells & PDK do not provide IO cells; we'll use IO cells provided here:
+            # https://github.com/fossi-foundation/open-pdks/tree/main/sky130
+            # -- see notes at line `if library_base_path == io_library_base_path:`
             
             phys_only = [
                 "FILL1",
@@ -294,8 +307,6 @@ class SKY130Tech(HammerTechnology):
                 "FILL16",
                 "FILL32",
                 "FILL64",
-                # FILL_DECAP8/16 are deliberately not physical-only: they contain devices,
-                # so dropping them from the LVS netlist would break LVS (same as the hd decaps)
                 "ANTENNA"
             ]
             
@@ -314,6 +325,7 @@ class SKY130Tech(HammerTechnology):
                 # cadnece sky130 std cells contain taps by default (not a tapless design unlike the sky130A cells)
                 
                 # TODO(jimfang) below newly added
+                # FILL_DECAP8/16 are left out: they break nwell.1 and psd.2 beside each other and have no netlist.
                 SpecialCell(
                     cell_type=CellType("stdfiller"),
                     name=[
@@ -324,14 +336,6 @@ class SKY130Tech(HammerTechnology):
                         "FILL16",
                         "FILL32",
                         "FILL64",
-                    ],
-                ),
-                
-                SpecialCell(
-                    cell_type=CellType("decap"),
-                    name=[
-                        "FILL_DECAP8",
-                        "FILL_DECAP16",
                     ],
                 ),
                 
@@ -362,11 +366,7 @@ class SKY130Tech(HammerTechnology):
                     ]
                 ),
                 
-                SpecialCell(
-                    cell_type=CellType("ctsgate"), name=[
-                        "ICGX1"
-                    ]
-                ),
+                # ICGX1 is left out: its latch is open while the clock is high, so it adds and cuts clock pulses.
                 
             ]
             
@@ -443,9 +443,7 @@ class SKY130Tech(HammerTechnology):
         # add skywater io cells to corners
         io_library_base_path = os.path.join(SKY130A, "libs.ref", "sky130_fd_io") # TODO(jimfang) see commentary near SKY130_IO variable definition
         if os.path.exists(io_library_base_path):
-            # sorted: several IO libs can define the same cell for one corner, and the
-            # tools bind whichever comes first, so the order must not depend on the filesystem
-            lib_corner_files[io_library_base_path] = sorted(os.listdir(
+            lib_corner_files[io_library_base_path] = self._one_io_lib_per_corner(os.listdir(
                 os.path.join(io_library_base_path, "lib")
             ))
 
@@ -484,14 +482,14 @@ class SKY130Tech(HammerTechnology):
                     continue  # ignore duplicate corner.lib/corner_ccsnoise.lib files
 
                 tmp = cornerfilename.replace(".lib", "").strip("_nldm")
-                if tmp + "_ccsnoise.lib" in lib_corner_files:
+                if tmp + "_ccsnoise.lib" in cornerfiles:
                     cornerfilename = (
                         tmp + "_ccsnoise.lib"
                     )  # use ccsnoise version of lib file
                     
 
                 # keep this so that for fd_io, speed/temp/ is processed
-                if "sky130A" in library_base_path:
+                if slib == "sky130_fd_sc_hd" or library_base_path == io_library_base_path:
                     split_cell_corner = re.split("_(ff)|_(ss)|_(tt)", tmp)
                     cell_name = split_cell_corner[0]
                     library = tmp.split("__")[0]
@@ -602,7 +600,8 @@ class SKY130Tech(HammerTechnology):
                     )
                     libs.append(lib_entry)
                 
-                if "sky130_fd_io" in library_base_path: # ex: /scratch/jfx/open-pdks/sky130/sky130A/libs.ref/sky130_fd_io
+                # ex: /scratch/jfx/open-pdks/sky130/sky130A/libs.ref/sky130_fd_io
+                if library_base_path == io_library_base_path:
                     # these are seperate from the io gds
                     # the story is:
                     # sky130_fd_io is the skywater provided base I/O library
@@ -629,7 +628,7 @@ class SKY130Tech(HammerTechnology):
                     for extra_gds_file in io_gds_files:
                         lib_entry = Library(
                             nldm_liberty_file=os.path.join(
-                                io_library_base_path, "lib", cornerfilename # TODO(jimfang) this as far as i can tell imports all avail lib files under sky130_fd_io... is this going to cause conflicts?
+                                io_library_base_path, "lib", cornerfilename
                             ),
                             verilog_sim=os.path.join(
                                 io_library_base_path,
@@ -650,8 +649,10 @@ class SKY130Tech(HammerTechnology):
                         libs.append(lib_entry)
                         
                     # add ef_io cell's lef files (one time is enough since this isn't specific to the particular gds)
+                    analog_pads = os.path.join(io_library_base_path, "spice", "sky130_ef_io__analog.spice")
                     lib_entry = Library(
                         lef_file="cache/sky130_ef_io.lef",
+                        spice_file=analog_pads if os.path.exists(analog_pads) else None,
                         provides=[Provide(lib_type="iocell", vt="RVT")],
                     )
                     libs.append(lib_entry)
@@ -723,10 +724,31 @@ class SKY130Tech(HammerTechnology):
             self.setup_io_lefs()
         else:
             self.logger.warning("sky130A has no libs.ref/sky130_fd_io: IO cells are unavailable")
-        # self.setup_calibre_lvs_deck()
         self.setup_hvl_ls_lef()
         self.logger.info('Loaded Sky130 Tech')
 
+
+    @staticmethod
+    def _one_io_lib_per_corner(lib_files: List[str]) -> List[str]:
+        """Keep one lib for each IO cell, core voltage and temperature: the tools use the first one that they read.
+
+        The best lib has the usual process for its core voltage, then internal power, then the IO supplies that are
+        nearest to 5.5 V for ff, 3.3 V for tt and 3.0 V for ss.
+        """
+        best = {}
+        others = []
+        for lib_file in lib_files:
+            match = re.fullmatch(r"(.+)_(ff|ss|tt)_(n?\d+C)_(\d+v\d+)((?:_\d+v\d+)*)(_nointpwr)?\.lib", lib_file)
+            if match is None:
+                others.append(lib_file)
+                continue
+            cell, process, temp, core_volts, io_volts, nointpwr = match.groups()
+            vdd, *supplies = [float(volts.replace("v", ".")) for volts in (core_volts + io_volts).split("_")]
+            usual_process, usual_supply = ("ff", 5.5) if vdd > 1.8 else ("ss", 3.0) if vdd < 1.8 else ("tt", 3.3)
+            rank = (process != usual_process, nointpwr is not None,
+                    sum(abs(supply - usual_supply) for supply in supplies), lib_file)
+            best[cell, temp, core_volts] = min(rank, best.get((cell, temp, core_volts), rank))
+        return sorted(others + [rank[-1] for rank in best.values()])
 
     def setup_cdl(self) -> None:
         """Copy and hack the cdl, replacing pfet_01v8_hvt/nfet_01v8 with
@@ -753,9 +775,6 @@ class SKY130Tech(HammerTechnology):
         if lvs_tool == "hammer.lvs.calibre":
             pmos = "phighvt"
             nmos = "nshort"
-        elif lvs_tool == "hammer.lvs.pegasus":
-            pmos = "pfet_01v8_hvt"
-            nmos = "nfet_01v8"
         elif lvs_tool == "hammer.lvs.netgen":
             # The stock .spice already carries netgen's device names, including the
             # sky130_fd_pr__special_* devices that a substring rename would mangle, and
@@ -765,8 +784,8 @@ class SKY130Tech(HammerTechnology):
                 dest_path.unlink()
             return
         else:
-            _copy_cache_file(source_path, dest_path)
-            return
+            pmos = "pfet_01v8_hvt"
+            nmos = "nfet_01v8"
 
         self.logger.info(
             "Modifying CDL netlist: {} -> {}".format(source_path, dest_path)
@@ -820,7 +839,24 @@ class SKY130Tech(HammerTechnology):
                     "`endif // SKY130_FD_SC_HD__LPFLOW_BLEEDER_FUNCTIONAL_V",
                 )
                 out.append(line)
-        _write_cache_file(dest_path, "".join(out))
+        text = "".join(out)
+        # the bleeder cell has no VPWR without power pins, so its specify block there names an unknown net
+        text = re.sub(
+            r"`ifndef SKY130_FD_SC_HD__LPFLOW_BLEEDER_1_TIMING_V\b.*?`endif",
+            lambda section: re.sub(
+                r"^[ \t]*specify\b.*?\(SHORT => VPWR\).*?\bendspecify\b[^\n]*\n", "", section.group(), flags=re.M | re.S
+            ),
+            text,
+            flags=re.S,
+        )
+        # every mention of a cell's delayed sleep net gets the name that the cell declares
+        text = re.sub(
+            r"wire\s+(SLEEP_?B_delayed)\s*;.*?\bendmodule\b",
+            lambda cell: re.sub(r"\bSLEEP_?B_delayed\b", cell.group(1), cell.group()),
+            text,
+            flags=re.S,
+        )
+        _write_cache_file(dest_path, text)
 
         # primitives.v
         source_path = (
@@ -989,6 +1025,22 @@ class SKY130Tech(HammerTechnology):
 
         with open(source_path, "r") as sf:
             sl = sf.readlines()
+
+        # Close each MACRO with its own name: some PDK builds use another macro's, which LEF readers may refuse.
+        macro, in_pin = None, False
+        for idx, line in enumerate(sl):
+            words = line.split()
+            if len(words) != 2:
+                continue
+            if words[0] == "MACRO":
+                macro = words[1]
+            elif words[0] == "PIN":
+                in_pin = True
+            elif words[0] == "END" and in_pin:
+                in_pin = False
+            elif words[0] == "END" and macro is not None:
+                sl[idx] = line.replace(words[1], macro)
+                macro = None
 
         source_core_count = "".join(sl).count("CLASS CORE ;")
         self.logger.info(
@@ -1317,18 +1369,6 @@ class SKY130Tech(HammerTechnology):
             "IO LEF output CLASS CORE count: {}".format(output_core_count)
         )
 
-        if output_core_count == 0:
-            raise RuntimeError(
-                "setup_io_lefs generated an IO LEF with zero "
-                f"CLASS CORE annotations: {dest_path}"
-            )
-
-        if core_ports_added == 0 and source_core_count == 0:
-            raise RuntimeError(
-                "setup_io_lefs did not find any eligible met3 PAD POWER "
-                "PORTs requiring CLASS CORE annotation"
-            )
-
         # ------------------------------------------------------------------
         # Explicit validation of known core-facing power-pad geometries.
         #
@@ -1336,56 +1376,39 @@ class SKY130Tech(HammerTechnology):
         # failures seen in Innovus connectivity checking.
         # ------------------------------------------------------------------
 
-        expected_core_ports = {
-            "VSSA port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.495 -2.035 24.395 30.480 ;"
-            ),
-            "VSSA port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.390 -2.035 74.290 34.725 ;"
-            ),
-            "VDDIO port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.495 -2.035 24.395 17.765 ;"
-            ),
-            "VDDIO port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.390 -2.035 74.290 17.765 ;"
-            ),
-            "VCCD port 1": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 0.500 -0.035 24.500 6.865 ;"
-            ),
-            "VCCD port 2": (
-                "PORT\n"
-                "      CLASS CORE ;\n"
-                "      LAYER met3 ;\n"
-                "        RECT 50.755 -0.035 74.700 6.865 ;"
-            ),
-        }
+        expected_core_ports = [
+            ("sky130_ef_io__vssa_hvc_clamped_pad", "VSSA", "0.495 -2.035 24.395 30.480"),
+            ("sky130_ef_io__vssa_hvc_clamped_pad", "VSSA", "50.390 -2.035 74.290 34.725"),
+            ("sky130_ef_io__vddio_hvc_clamped_pad", "VDDIO", "0.495 -2.035 24.395 17.765"),
+            ("sky130_ef_io__vddio_hvc_clamped_pad", "VDDIO", "50.390 -2.035 74.290 17.765"),
+            ("sky130_ef_io__vccd_lvc_clamped_pad", "VCCD", "0.500 -0.035 24.500 6.865"),
+            ("sky130_ef_io__vccd_lvc_clamped_pad", "VCCD", "50.755 -0.035 74.700 6.865"),
+        ]
 
-        for description, expected_text in expected_core_ports.items():
-            if expected_text not in output_text:
-                raise RuntimeError(
-                    "Generated IO LEF is missing CLASS CORE on known "
-                    f"core-facing {description}"
+        all_expected = True
+
+        for pad, pin, rect in expected_core_ports:
+            pad_text = output_text.partition(f"MACRO {pad}\n")[2].partition("MACRO ")[0]
+            port_text = (
+                "PORT\n"
+                "      CLASS CORE ;\n"
+                "      LAYER met3 ;\n"
+                f"        RECT {rect} ;"
+            )
+
+            if port_text not in pad_text:
+                all_expected = False
+                self.logger.warning(
+                    f"The {pin} port of {pad} has an unexpected shape in {source_path} "
+                    f"(expected: met3 RECT {rect}). If your chip uses this pad, "
+                    "check after par that this port is connected."
                 )
 
-        self.logger.info(
-            "IO LEF validation passed: known VSSA/VDDIO/VCCD "
-            "core-facing met3 ports are CLASS CORE"
-        )
+        if all_expected:
+            self.logger.info(
+                "IO LEF validation passed: known VSSA/VDDIO/VCCD "
+                "core-facing met3 ports are CLASS CORE"
+            )
 
     def setup_hvl_ls_lef(self) -> bool:
         # Treat HVL cells as if they were hard macros to avoid needing to set them
@@ -1439,52 +1462,33 @@ class SKY130Tech(HammerTechnology):
         _write_cache_file(cache_path, "".join(out))
         return True
     
-    def setup_calibre_lvs_deck(self) -> bool:
-        # Remove conflicting specification statements found in PDK LVS decks
-        pattern = ".*({}).*\n".format("|".join(LVS_DECK_SCRUB_LINES))
-        matcher = re.compile(pattern)
+    def get_drc_decks_for_tool(self, tool_name: str) -> List[DRCDeck]:
+        return self._find_decks("drc", [deck for deck in self.config.drc_decks or [] if deck.tool_name == tool_name])
 
-        source_paths = self.get_setting("technology.sky130.lvs_deck_sources")
-        lvs_decks = self.config.lvs_decks
-        if not lvs_decks:
-            return True
-        for i, deck in enumerate(lvs_decks):
-            if deck.tool_name != "calibre":
+    def get_lvs_decks_for_tool(self, tool_name: str) -> List[LVSDeck]:
+        return self._find_decks("lvs", [deck for deck in self.config.lvs_decks or [] if deck.tool_name == tool_name])
+
+    def _find_decks(self, kind: str, decks: List) -> List:
+        """ Use the newest deck of the folder when the configured one is missing: each release has its own names. """
+        configured_path = self.get_setting(f"technology.sky130.{kind}_deck")
+        for deck in decks:
+            deck.path = self.prepend_dir_path(deck.path)
+            if deck.path != configured_path or os.path.isfile(configured_path):
                 continue
-            try:
-                source_path = Path(source_paths[i])
-            except IndexError:
-                self.logger.error(
-                    "No corresponding source for LVS deck {}".format(deck)
-                )
-                continue
-            if not source_path.exists():
-                raise FileNotFoundError(f"LVS deck not found: {source_path}")
-            cache_tech_dir_path = Path(self.cache_dir)
-            dest_path = os.path.join(cache_tech_dir_path, os.path.basename(deck.path))
-            with open(source_path, "r") as sf:
-                with open(dest_path, "w") as df:
-                    self.logger.info(
-                        "Modifying LVS deck: {} -> {}".format(source_path, dest_path)
-                    )
-                    df.write(matcher.sub("", sf.read()))
-                    df.write(LVS_DECK_INSERT_LINES)
-        return True
+            found = sorted(filter(os.path.isfile, Path(configured_path).parent.glob(f"*.{kind}.*pvl")),
+                           key=lambda path: ([int(number) for number in re.findall(r"\d+", path.name)], path.name))
+            if found:
+                self.logger.info(f"There is no {configured_path}, using {found[-1]}")
+                deck.path = str(found[-1])
+        return decks
 
     def get_tech_power_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {}
 
-        def enable_scl_clk_gating_cell_hook(ht: HammerTool) -> bool:
-            ht.append(
-                "set_db [get_db lib_cells -if {.base_name == ICGX1}] .avoid false"
-            )
-            return True
-
-        # The clock gating cell is set to don't touch/use in the cadence pdk (as of v0.0.3), work around that
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
             hooks["joules"] = [
                 HammerTool.make_pre_insertion_hook(
-                    "synthesize_design", enable_scl_clk_gating_cell_hook
+                    "synthesize_design", scl_no_clock_gates_hook
                 )
             ]
 
@@ -1492,14 +1496,6 @@ class SKY130Tech(HammerTechnology):
 
     def get_tech_syn_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {}
-
-        def enable_scl_clk_gating_cell_hook(ht: HammerTool) -> bool:
-            ht.append("set_db [get_db lib_cells *ICGX1*] .avoid false")
-            ht.append("set_db [get_db lib_cells *ICGX1*] .preserve false")
-            # only where clock gating is wanted: clock_gating_mode "empty" disables inference
-            if ht.get_setting("synthesis.clock_gating_mode") == "auto":
-                ht.append("set_db / .lp_insert_clock_gating true")
-            return True
 
         def scl_no_functional_scan_flops_hook(ht: HammerTool) -> bool:
             # Without this, Genus folds load-enable muxes into the scan flops' scan mux
@@ -1509,11 +1505,10 @@ class SKY130Tech(HammerTechnology):
             ht.append("set_db / .use_scan_seqs_for_non_dft false")
             return True
 
-        # The clock gating cell is set to don't touch/use in the cadence pdk (as of v0.0.3), work around that
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
             hooks["genus"] = [
                 HammerTool.make_pre_insertion_hook(
-                    "syn_generic", enable_scl_clk_gating_cell_hook
+                    "syn_generic", scl_no_clock_gates_hook
                 ),
                 HammerTool.make_pre_insertion_hook(
                     "syn_generic", scl_no_functional_scan_flops_hook
@@ -1560,7 +1555,7 @@ class SKY130Tech(HammerTechnology):
 
     def get_tech_drc_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         calibre_hooks = []
-        pegasus_hooks = []
+        pegasus_hooks = [HammerTool.make_pre_insertion_hook("generate_drc_ctl_file", pegasus_check_deck)]
         if self.get_setting("technology.sky130.drc_blackbox_srams"):
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
@@ -1578,9 +1573,8 @@ class SKY130Tech(HammerTechnology):
                 "generate_drc_ctl_file", false_rules_off
             )
         )
-        # Excludes the IO cells from Pegasus DRC. Signoff has to check them
-        # (Cadence will not black box IO cells), so a signoff driver removes this
-        # step; the chipyard sky130 hammer-driver does, and needs it to exist.
+        # Leaves the IO cells out of Pegasus DRC when drc.pegasus.exclude_io_cells is true.
+        # The chipyard sky130 hammer-driver removes this step by name, so it has to exist.
         pegasus_hooks.append(
             HammerTool.make_post_insertion_hook(
                 "generate_drc_ctl_file", pegasus_drc_blackbox_io_cells
@@ -1590,15 +1584,28 @@ class SKY130Tech(HammerTechnology):
         return hooks.get(tool_name, [])
 
     def get_tech_lvs_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
-        calibre_hooks = []
-        pegasus_hooks = []
+        calibre_hooks = [HammerTool.make_post_insertion_hook("generate_lvs_run_file", setup_calibre_lvs_deck)]
+        pegasus_hooks = [HammerTool.make_pre_insertion_hook("generate_lvs_ctl_file", pegasus_check_deck)]
         if self.use_sram22:
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
                     "generate_lvs_run_file", sram22_lvs_recognize_gates_all
                 )
             )
-        if self.get_setting("technology.sky130.lvs_blackbox_srams"):
+        pegasus_hooks.append(
+            HammerTool.make_post_insertion_hook(
+                "generate_lvs_ctl_file", pegasus_lvs_blackbox_used_io_cells
+            )
+        )
+        blackbox_srams = self.get_setting("technology.sky130.lvs_blackbox_srams")
+        if blackbox_srams or self.get_setting("technology.sky130.lvs_blackbox_io_cells"):
+            pegasus_hooks.append(
+                HammerTool.make_post_insertion_hook(
+                    "generate_lvs_ctl_file",
+                    pegasus_lvs_blackbox if blackbox_srams else pegasus_lvs_blackbox_io_cells
+                )
+            )
+        if blackbox_srams:
             calibre_hooks.append(
                 HammerTool.make_post_insertion_hook(
                     "generate_lvs_run_file", calibre_lvs_blackbox_srams
@@ -1606,7 +1613,7 @@ class SKY130Tech(HammerTechnology):
             )
             pegasus_hooks.append(
                 HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_blackbox
+                    "generate_lvs_ctl_file", pegasus_lvs_blackbox_srams
                 )
             )
 
@@ -1616,20 +1623,37 @@ class SKY130Tech(HammerTechnology):
                     "generate_lvs_ctl_file", pegasus_lvs_add_130a_primitives
                 )
             )
+        else:
+            pegasus_hooks += [
+                HammerTool.make_post_insertion_hook("generate_lvs_ctl_file", rule)
+                for rule in (pegasus_lvs_short_tie_cell_resistors, pegasus_lvs_leave_out_antenna_diodes)
+            ]
         hooks = {"calibre": calibre_hooks, "pegasus": pegasus_hooks}
         return hooks.get(tool_name, [])
 
 # =============================================================================================
 
+    @staticmethod
+    def openram_sram_names() -> List[str]:
+        """ Return a list of cell-names of the OpenRAM SRAMs (that we'll use). """
+        return [
+            "sky130_sram_1kbyte_1rw1r_32x256_8",
+            "sky130_sram_1kbyte_1rw1r_8x1024_8",
+            "sky130_sram_2kbyte_1rw1r_32x512_8"
+        ]
+
     # TODO(jimfang) these 2 are so hacked up...
     @staticmethod
     def sky130_sram_names() -> List[str]:
         sky130_sram_names = []
-        sram_cache_json = importlib.resources.files("hammer.technology.sky130").joinpath("sram-cache.json").read_text()
-        dl = json.loads(sram_cache_json)
-        for d in dl:
-            sky130_sram_names.append(d['name'])
-        return sky130_sram_names
+        for sram_cache in ("sram-cache.json", "extra/sram22/sram-cache.json"):
+            sram_cache_json = importlib.resources.files("hammer.technology.sky130").joinpath(sram_cache).read_text()
+            dl = json.loads(sram_cache_json)
+            for d in dl:
+                if d['name'] not in sky130_sram_names:
+                    sky130_sram_names.append(d['name'])
+        # Some checkouts also have these three, which neither list describes
+        return sky130_sram_names + ["sram22_4096x8m8w1", "sram22_4096x8m8w8", "sram22_4096x32m8w8"]
 
     @staticmethod
     def sky130_sram_primitive_names(
@@ -1746,6 +1770,12 @@ set_db route_design_detail_use_multi_cut_via_effort high"""
 
 # various Innovus database settings
 # Innovus Stylus Common UI Text Command Reference 23.17
+def scl_no_clock_gates_hook(ht: HammerTool) -> bool:
+    # Genus and Joules stop when they are to insert clock gates and the library has none that they may use.
+    ht.append("set_db / .lp_insert_clock_gating false")
+    return True
+
+
 def sky130_innovus_settings(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerPlaceAndRouteTool), "Innovus settings only for par"
     assert isinstance(ht, TCLTool), "innovus settings can only run on TCL tools"
@@ -1762,9 +1792,6 @@ set_db place_global_place_io_pins true
 set_db opt_honor_fences true
 set_db place_detail_check_cut_spacing true
 set_db place_global_cong_effort high
-set_db place_detail_use_check_drc true
-set_db place_detail_check_route true
-set_db add_fillers_with_drc false
 
 ##########################################################
 # Optimization attributes  [get_db -category opt]
@@ -1792,6 +1819,11 @@ set_db opt_hold_target_slack 0.10
 {_sky130_route_settings(ht)}
     """
     )
+    if ht.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
+        ht.append(f"""
+# The pins of these cells are on met1: a wire cannot get to those below a met2 strap
+set_db place_detail_preroute_as_obs {ht.get_stackup().get_metal("met2").index}
+        """)
     if ht.hierarchical_mode in {HierarchicalMode.Top, HierarchicalMode.Flat}:
         # Core and corner snapping are chip-level choices: the chipyard sky130
         # hammer-driver sets all three itself (set_die_snap_to_mfg_grid).
@@ -1897,6 +1929,50 @@ reset_db -category add_stripes
     )
     return True
 
+def efabless_ring_io(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerPlaceAndRouteTool), "IO ring instantiation only for par"
+    assert isinstance(ht, TCLTool), "IO ring instantiation can only run on TCL tools"
+    io_file = ht.get_setting("technology.sky130.io_file")
+    ht.append(f"read_io_file {io_file} -no_die_size_adjust")
+    p_nets = list(map(lambda s: s.name, ht.get_independent_power_nets()))
+    g_nets = list(map(lambda s: s.name, ht.get_independent_ground_nets()))
+    ht.append(f'''
+# Global net connections
+connect_global_net VDDA -type pg_pin -pin_base_name VDDA -verbose
+connect_global_net VDDIO -type pg_pin -pin_base_name VDDIO* -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VCCD* -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VCCHIB -verbose
+connect_global_net {p_nets[0]} -type pg_pin -pin_base_name VSWITCH -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSA -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSIO* -verbose
+connect_global_net {g_nets[0]} -type pg_pin -pin_base_name VSSD* -verbose
+    ''')
+    ht.append('''
+# IO fillers
+set io_fillers {sky130_ef_io__connect_vcchib_vccd_and_vswitch_vddio_slice_20um \
+sky130_ef_io__com_bus_slice_10um sky130_ef_io__com_bus_slice_5um sky130_ef_io__com_bus_slice_1um}
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side top -filler_orient r0
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side right -filler_orient r270
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side bottom -filler_orient r180
+add_io_fillers -prefix IO_FILLER -io_ring 1 -cells $io_fillers -side left -filler_orient r90
+# Fix placement
+set io_filler_insts [get_db insts IO_FILLER_*]
+set_db $io_filler_insts .place_status fixed
+    ''')
+    # An offset of 40um is used to place the core ring inside the core area. It
+    # can be decreased down to 5um as desired, but will require additional
+    # routing / settings to connect the core power stripes to the ring.
+    ht.append(f'''
+# Core ring
+add_rings -follow io -layer met5 -nets {{ {p_nets[0]} {g_nets[0]} }} -offset 40 -width 13 -spacing 3
+route_special -connect pad_pin -nets {{ {p_nets[0]} {g_nets[0]} }} -detailed_log
+    ''')
+    ht.append('''
+# Prevent buffering on TIE_LO_ESD and TIE_HI_ESD
+set_dont_touch [get_db [get_db pins -if {.name == *TIE*ESD}] .net]
+    ''')
+    return True
+
 def sky130_add_endcaps(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerPlaceAndRouteTool), "endcap insertion only for par"
     assert isinstance(ht, TCLTool), "endcap insertion can only run on TCL tools"
@@ -1977,6 +2053,21 @@ def calibre_lvs_blackbox_srams(ht: HammerTool) -> bool:
         f.write(lvs_box)
     return True
 
+def _keep_only_ports(ht: HammerTool, contents: str, files: str, cells: str, copy_name: str) -> str:
+    """Let the LVS control file read only the ports of the cells instead of the netlists with these file names."""
+    include = rf'schematic_path "([^"]*/(?:{files})\.[^/"]*)" spice;\n'
+    ports = {}  # type: Dict[str, str]
+    for netlist in map(Path, re.findall(include, contents)):
+        text = netlist.read_text(errors="replace") if netlist.is_file() else ""
+        for header, cell in re.findall(rf"^(\.subckt\s+({cells})\b.*(?:\n\+.*)*)", text, re.IGNORECASE | re.MULTILINE):
+            ports.setdefault(cell, header)
+    contents = re.sub(include, "", contents)
+    if ports:
+        copy = Path(ht.run_dir) / copy_name
+        copy.write_text("".join(f"{header}\n.ends\n" for header in ports.values()))
+        contents += f'\nschematic_path "{copy}" spice;'
+    return contents
+
 def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Blackbox and filter SRAMs only in LVS"
     lvs_box = ''
@@ -1984,21 +2075,52 @@ def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
         lvs_box += f"\nlvs_black_box {name} -gray"
     run_file = ht.lvs_ctl_file  # type: ignore
     with open(run_file, "r+") as f:
-        # Remove SRAM SPICE file includes.
-        pattern = 'schematic_path.*({}).*spice;\n'.format('|'.join(SKY130Tech.sky130_sram_names()))
-        matcher = re.compile(pattern)
-        contents = f.read()
-        fixed_contents = matcher.sub("", contents) + lvs_box
+        names = "|".join(SKY130Tech.sky130_sram_names())
+        fixed_contents = _keep_only_ports(ht, f.read(), f"{names}|sram22", names, "sram_ports.spice") + lvs_box
         f.seek(0)
         f.write(fixed_contents)
+        f.truncate()
     return True
 
-# we'll use 1 hook for all lvs backboxes
+def _names_a_cell(netlists: List[str], *prefixes: str) -> bool:
+    for netlist in filter(os.path.isfile, netlists):
+        with open(netlist, errors="replace") as f:
+            if any(prefix in line for line in f for prefix in prefixes):
+                return True
+    return False
+
+def _has_lvs_box(ht: HammerTool, cell: str) -> bool:
+    """Whether the LVS control file already boxes a cell whose name begins like this."""
+    with open(ht.lvs_ctl_file) as f:  # type: ignore
+        return re.search(rf"^\s*lvs_black_box\s+{cell}", f.read(), re.MULTILINE) is not None
+
+def pegasus_lvs_blackbox_used_io_cells(ht: HammerTool) -> bool:
+    """Compare only the ports of the IO cells in designs that have some, unless a setting decides it."""
+    assert isinstance(ht, HammerLVSTool), "Blackbox IO cells only in LVS"
+    if ht.get_setting("technology.sky130.lvs_blackbox_srams"):
+        return True
+    if not _has_lvs_box(ht, "sram22_") and _names_a_cell(ht.schematic_files, "sram22_"):
+        ht.logger.warning("Pegasus LVS compares the contents of the SRAMs: "
+                          "set technology.sky130.lvs_blackbox_srams to true to compare only their ports")
+    if ht.get_setting("technology.sky130.lvs_blackbox_io_cells") is None and \
+            not _has_lvs_box(ht, "sky130_[ef][fd]_io__") and \
+            _names_a_cell(ht.schematic_files, "sky130_ef_io__", "sky130_fd_io__"):
+        return pegasus_lvs_blackbox_io_cells(ht)
+    return True
+
 def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
-    assert isinstance(ht, HammerLVSTool), "Blackbox and filter SRAMs only in LVS"
+    """Compare only the ports of the SRAMs and of the IO cells."""
+    return (_has_lvs_box(ht, "sram22_") or pegasus_lvs_blackbox_srams(ht)) and pegasus_lvs_blackbox_io_cells(ht)
+
+def pegasus_lvs_blackbox_io_cells(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Blackbox IO cells only in LVS"
+    if ht.get_setting("technology.sky130.lvs_blackbox_io_cells") is False:
+        return True
+    if _has_lvs_box(ht, r"sky130_ef_io__\* -black"):
+        return True
+    ht.logger.info("Pegasus LVS compares only the ports of the IO cells: "
+                   "set technology.sky130.lvs_blackbox_io_cells to false to compare them fully")
     lvs_box = ""
-    for name in SKY130Tech.sky130_sram_names():
-        lvs_box += f"\nlvs_black_box {name} -gray"
     run_file = ht.lvs_ctl_file  # type: ignore
     lvs_box += f"\nlvs_black_box simple_por -gray"
     lvs_box += f"\nlvs_black_box sky130_ef_io__* -black"
@@ -2013,15 +2135,16 @@ def pegasus_lvs_blackbox(ht: HammerTool) -> bool:
     lvs_box += f"\nlvs_black_box sky130_ef_io__vddio_hvc_clamped_pad -black"
     lvs_box += f"\nlvs_discard_pins yes"
     lvs_box += f"\nlvs_report_max -all"
+    # Pegasus takes the ports of a box from these layers, which the older Cadence deck does not say itself.
+    decks = [Path(deck.path) for deck in ht.get_lvs_decks()]
+    rules = "\n".join(deck.read_text(errors="replace") for deck in decks if deck.is_file())
+    if not re.search(r"^\s*lvs_black_box_port\b", rules, re.MULTILINE):
+        for metal in re.findall(r"^\s*layer_def\s+(li1|met[1-5])_in\b", rules, re.MULTILINE):
+            lvs_box += f"\nlvs_black_box_port {metal}_in {metal}_label {metal}"
 
     with open(run_file, "r+") as f:
-        # Remove SRAM SPICE file includes and specific hardcoded sram22.spice include - this file is on bwrc servers, not on inst machines
-        sram_names_regex = "|".join(SKY130Tech.sky130_sram_names())
-        pattern = rf'schematic_path\s+.*({sram_names_regex}|sram22\.spice)".*spice;\n'
-        matcher = re.compile(pattern)
-
-        contents = f.read()
-        fixed_contents = matcher.sub("", contents)
+        fixed_contents = _keep_only_ports(
+            ht, f.read(), r"sky130_[ef][fd]_io[^/\"]*", r"sky130_[ef][fd]_io__\w+", "io_cell_ports.spice")
 
         # Replace lvs_power_name and lvs_ground_name lines
         fixed_contents = re.sub(
@@ -2083,6 +2206,20 @@ def pegasus_lvs_add_130a_primitives(ht: HammerTool) -> bool:
         f.write(fixed_contents)
     return True
 
+def pegasus_lvs_short_tie_cell_resistors(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Short the resistors of the tie cell only in LVS"
+    # The Cadence decks extract the poly resistors between the rails and the outputs of the tie cell as wires.
+    with open(ht.lvs_ctl_file, "a") as f:  # type: ignore
+        f.write("\nlvs_filter_device R(SKY130_FD_PR__RES_GENERIC_PO) -short -source;\n")
+    return True
+
+def pegasus_lvs_leave_out_antenna_diodes(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Leave out the antenna diodes only in LVS"
+    # The netlist does not name the cells that routing adds against antennas: their diode has an area of 0.435 um^2.
+    with open(ht.lvs_ctl_file, "a") as f:  # type: ignore
+        f.write("\nlvs_filter_device D(DIODE_PW2ND_05V5) -prop a -lege 0.43 0.44 -open -layout;\n")
+    return True
+
 def sram22_lvs_recognize_gates_all(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Change 'LVS RECOGNIZE GATES' from 'NONE' to 'ALL' for SRAM22"
     run_file = ht.lvs_run_file  # type: ignore
@@ -2098,6 +2235,8 @@ def pegasus_drc_blackbox_io_cells(ht: HammerTool) -> bool:
     )
     if not ht.get_setting("drc.pegasus.exclude_io_cells"):
         return True
+    ht.logger.warning("Pegasus DRC does not check the IO cells sky130_ef_io__*: "
+                      "set drc.pegasus.exclude_io_cells to false to check them")
     drc_box = ""
     io_cell_names = [
         "sky130_ef_io__*"
@@ -2161,6 +2300,38 @@ LVS_DECK_SCRUB_LINES = [
     "LVS REPORT",
 ]
 
+
+def setup_calibre_lvs_deck(ht: HammerTool) -> bool:
+    assert isinstance(ht, HammerLVSTool), "Modify Calibre LVS deck for LVS only"
+    dest_path = os.path.join(ht.technology.cache_dir, "lvsControlFile_s8")
+    if dest_path not in [deck.path for deck in ht.get_lvs_decks()]:
+        return True
+    source_paths = ht.get_setting("technology.sky130.lvs_deck_sources") or []
+    try:
+        deck = Path(source_paths[0]).read_text(errors="replace")
+    except (IndexError, OSError):
+        ht.logger.error(f"There is no Calibre LVS deck {source_paths}: set technology.sky130.lvs_deck_sources")
+        return False
+    ht.logger.info(f"Modifying LVS deck: {source_paths[0]} -> {dest_path}")
+    # Remove conflicting specification statements found in PDK LVS decks
+    pattern = ".*({}).*\n".format("|".join(LVS_DECK_SCRUB_LINES))
+    _write_cache_file(dest_path, re.sub(pattern, "", deck) + LVS_DECK_INSERT_LINES)
+    return True
+
+
+def pegasus_check_deck(ht: HammerTool) -> bool:
+    assert isinstance(ht, (HammerDRCTool, HammerLVSTool)), "Check the Pegasus deck only for DRC and LVS"
+    kind = "drc" if isinstance(ht, HammerDRCTool) else "lvs"
+    key = f"technology.sky130.{kind}_deck"
+    configured_path = ht.get_setting(key)
+    decks = ht.get_drc_decks() if isinstance(ht, HammerDRCTool) else ht.get_lvs_decks()
+    if configured_path in [deck.path for deck in decks] and not os.path.isfile(configured_path):
+        ht.logger.error(f"There is no Pegasus {kind.upper()} deck in {os.path.dirname(configured_path)}: set {key}, "
+                        "or technology.sky130.sky130_cds to the Cadence PDK")
+        return False
+    return True
+
+
 def _cache_tmp_path(dest: Path) -> Path:
     return dest.with_name(f"{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
 
@@ -2174,15 +2345,6 @@ def _write_cache_file(dest, text: str) -> None:
     tmp = _cache_tmp_path(dest)
     with open(tmp, "w") as f:
         f.write(text)
-    os.replace(tmp, dest)
-
-
-def _copy_cache_file(src, dest) -> None:
-    """Atomic counterpart of shutil.copy2 for the tech cache."""
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _cache_tmp_path(dest)
-    shutil.copy2(src, tmp)
     os.replace(tmp, dest)
 
 

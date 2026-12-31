@@ -38,12 +38,14 @@ Formal Verification Inputs
 
 Running the ``syn-to-formal`` action after running synthesis will automatically generate the Hammer IR required to pipe the synthesis outputs to the Hammer formal verification tool, and should be included in the Hammer call, as demonstrated in the "Post-Synthesis Formal Verification" command below.  The same goes for post-place-and-route formal verification.
 
-At this time, only netlists are passed to the formal verification tool. Additional files (SDCs, CPFs, etc.) are needed for more advanced formal verification checks but are not yet currently supported. Similarly, formal verification on the behavioral RTL is also not yet supported.
+After synthesis, the RTL that synthesis read is compared with the synthesized netlist, with the same defines and include folders. After place-and-route, the synthesized netlist is compared with the netlist of the layout. Additional files (SDCs, CPFs, etc.) are needed for more advanced formal verification checks but are not yet currently supported.
 
 Formal Verification Outputs
 -------------------------------
 
 The formal verification tool produces reports in ``OBJ_DIR/formal-rundir/``. Outputs from formal verification flows such as engineering change order (ECO) patches are not yet supported.
+
+Conformal writes its result to ``formal_results.rpt`` in this folder. The step fails unless Conformal proves the two designs equal. It compares SRAMs only by their pins and treats analog cells as black boxes. Set ``formal.conformal.version`` to the release that you have (default ``212``) and ``formal.conformal.license`` to your license: ``L``, ``XL``, or ``GXL`` (default). ``L`` cannot prove larger designs after synthesis.
 
 Formal Verification Commands
 -------------------------------

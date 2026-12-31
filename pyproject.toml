@@ -15,7 +15,7 @@ maintainers = [
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "pydantic>=2.12.2,<3",
+    "pydantic>=2.6.3,<3",
     "PyYAML>=6.0,<7",
     "ruamel.yaml>=0.17.21,<0.18",
     "networkx>=3.0,<4",
@@ -72,6 +72,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["hammer"]
+
+[tool.poetry]
+packages = [{include = "hammer"}]
+
+[tool.poetry.dependencies]
+# Poetry resolves for this whole range, and some packages of the dev group rule out Python 4.
+python = ">=3.9,<4"
 
 [tool.tox]
 legacy_tox_ini = """

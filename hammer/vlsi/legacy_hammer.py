@@ -125,16 +125,16 @@ def apply(driver: Any) -> bool:
 def forget_stage_records(driver: Any, stage: str, run_dir: str, record: str) -> None:
     """Mark stage needs-rerun in record, when that file exists, and remove run_dir's resume marker,
     so another build_system cannot skip to or resume from this run's outputs."""
+    from hammer.config.config_src import record_lock, write_record
     from hammer.vlsi.substep_resume import MARKER_NAME
     master = Path(record)
     try:
         if master.is_file():
-            contents = json.loads(master.read_text())
-            if isinstance(contents, dict) and contents.get(f"{stage}.needsToRerun") is not True:
-                contents[f"{stage}.needsToRerun"] = True
-                tmp = master.with_name(f"{master.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(contents, sort_keys=True, indent=4, separators=(',', ': ')))
-                os.replace(tmp, master)
+            with record_lock(master):
+                contents = json.loads(master.read_text())
+                if isinstance(contents, dict) and contents.get(f"{stage}.needsToRerun") is not True:
+                    contents[f"{stage}.needsToRerun"] = True
+                    write_record(master, json.dumps(contents, sort_keys=True, indent=4, separators=(',', ': ')))
     except (OSError, ValueError) as e:
         driver.log.warning(f"Could not mark {stage} needs-rerun in {master} ({e}). Rerun {stage} with "
                            f"--force if you switch vlsi.core.build_system back from hammer.")

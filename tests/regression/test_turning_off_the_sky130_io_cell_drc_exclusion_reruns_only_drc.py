@@ -127,9 +127,9 @@ def test_turning_off_the_sky130_io_cell_drc_exclusion_reruns_only_drc(tmp_path, 
     monkeypatch.chdir(work)
     first = _run_drc(work, capsys)
     assert tool_runs == ["run_synthesis", "run_par", "run_drc"]
-    assert IO_EXCLUSION in first["ctl"]
+    assert IO_EXCLUSION not in first["ctl"]
     _forget_the_setting(work)
-    for kit, excluded in (("false", False), ("true", True)):
+    for kit, excluded in (("true", True), ("false", False)):
         tool_runs.clear()
         out = _run_drc(work, capsys, kit)
         assert "Database unchanged, can skip syn" in out["syn"]

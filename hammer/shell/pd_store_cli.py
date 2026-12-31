@@ -63,7 +63,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from hammer.config import HammerJSONEncoder
-from hammer.vlsi import pd_store
+from hammer.vlsi import last_run, pd_store
 
 
 def _cmd_init(_args: argparse.Namespace) -> int:
@@ -197,7 +197,13 @@ def _cmd_stage_pull(args: argparse.Namespace) -> int:
             )
             return 2
     rundir.parent.mkdir(parents=True, exist_ok=True)
+    note = last_run.note_inside(args.rundir, args.stage)
+    noted = note.exists()
     pd_store.untar_to_directory(data, rundir.parent, as_name=rundir.name)
+    last_run.forget(args.master or "master_database.json", args.stage)
+    if noted:
+        # By another record than that one the folder would still hold its last run.
+        note.write_text("{}")
     print(f"sha256={sha} stage={stored_stage} extracted to {rundir}")
     return 0
 
@@ -1027,16 +1033,14 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
     stage_tag, log_name = {"syn": ("synthesis", "genus.log"),
                            "par": ("par", "innovus.log")}[args.stage]
     key = args.key
+    marker = substep_resume.read_marker(args.rundir)
     if key is None:
-        marker = substep_resume.read_marker(args.rundir)
         key = marker.get("stage_key") if marker else None
     if not key:
         print("No resume marker in that rundir; pass --key explicitly.")
         return 1
-    confirmed = substep_resume.confirmed_checkpoints(args.rundir, log_name)
-    ceiling = substep_resume._RESUME_CEILING.get(log_name)
-    if ceiling and ceiling in confirmed:
-        confirmed = confirmed[: confirmed.index(ceiling) + 1]
+    confirmed = substep_resume.up_to_ceiling(args.rundir, log_name, marker,
+                                             substep_resume.own_checkpoints(args.rundir, log_name))
     if not confirmed:
         print("No tool-confirmed checkpoints in that rundir; nothing trustworthy to push.")
         return 1
@@ -1056,6 +1060,8 @@ def _cmd_checkpoints_push(args: argparse.Namespace) -> int:
     print(f"Pushed pre_{step} ({size / 1e6:.1f} MB compressed) for stage "
           f"{stage_tag}. A rerun with matching inputs resumes from it; "
           f"see it with: studio checkpoints")
+    if marker and marker.get("stays_here"):
+        print("Its run read files that only the scripts name, so it fits only where those are the same.")
     return 0
 
 
@@ -1067,12 +1073,14 @@ def _cmd_checkpoints_fetch(args: argparse.Namespace) -> int:
     after a config change, where the automatic key-matched fetch won't fire.
     """
     from pathlib import Path
-    from hammer.vlsi import pd_store
+    from hammer.vlsi import pd_store, substep_resume
     rec = pd_store.fetch_checkpoint(ckpt_id=args.id)
     if rec is None:
         print(f"No checkpoint with id {args.id}.")
         return 1
     dest = pd_store.materialize_checkpoint(rec, Path(args.dest))
+    if substep_resume.read_marker(args.dest) is not None:
+        substep_resume.note_fetched(args.dest, rec)
     print(f"Wrote {dest} ({rec['size_bytes'] / 1e6:.1f} MB compressed, "
           f"stage {rec['stage']}, step {rec['step']}).")
     print(f"Continue with: --from_step {rec['step']} (or the DAG From-step field).")

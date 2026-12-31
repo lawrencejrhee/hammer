@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from hammer.config import HammerJSONEncoder
-from hammer.vlsi import CLIDriver, rtl_check
+from hammer.vlsi import CLIDriver, HammerDriver, rtl_check
+from tests.utils import fake_checkpoint_db as team
 
 
 def _fixed_digest(paths, include_dirs=(), defines=(), top_module=None):
@@ -71,4 +72,18 @@ class TestForceWithStartStep:
         _config(tmp_path)
         ck = self._stale_checkpoint(tmp_path, "step3")
         assert _run(tmp_path, "syn", "--force") == 0
-        assert not ck.exists()
+        assert ck.exists()
+        assert sorted(p.name for p in (tmp_path / "mock").iterdir()) == [
+            "step1.txt", "step2.txt", "step3.txt", "step4.txt"]
+
+
+@pytest.mark.parametrize("action, run", [("syn", "run_synthesis"), ("par", "run_par")])
+@pytest.mark.parametrize("flags, kept", [((), 1), (("--force",), 0)], ids=["plain", "force"])
+def test_a_forced_run_that_fails_leaves_no_uploaded_checkpoint(tmp_path, monkeypatch, action, run, flags, kept) -> None:
+    """The run after it would go on from one."""
+    db = team.resume_env(monkeypatch)
+    db.rows[(team.KEY, "step3")] = {"stage_key": team.KEY, "step": "step3"}
+    monkeypatch.setattr(HammerDriver, run, lambda *args: (False, {}))
+    _config(tmp_path, **{"par.inputs.top_module": "dummy", "par.inputs.input_files": [str(tmp_path / "top.v")]})
+    assert _run(tmp_path, action, *flags) != 0
+    assert len(db.rows) == kept

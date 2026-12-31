@@ -29,6 +29,7 @@ import re
 import stat
 import time
 from pathlib import Path
+from signal import SIGTERM, getsignal, signal
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -191,9 +192,10 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
         return run_fn()
     try:
         from hammer.vlsi import substep_resume
-        if not (substep_resume.is_enabled(driver) and substep_resume._db_enabled(driver)):
-            return run_fn()
+        streams = substep_resume.is_enabled(driver) and substep_resume._db_enabled(driver)
     except Exception:
+        streams = False
+    if not streams:
         return run_fn()
 
     import threading
@@ -208,7 +210,7 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
         last = done = None
         while not stop.wait(interval):
             try:
-                confirmed = substep_resume.confirmed_checkpoints(rundir, log_name)
+                confirmed = substep_resume.own_checkpoints(rundir, log_name)
                 # stamp cumulative tool CPU beside every checkpoint we see, so
                 # a later resume can price the steps it skips in CPU as well as
                 # wall time (checkpoint mtimes only carry the latter)
@@ -216,7 +218,7 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
                 if cpu_now is not None:
                     for step in confirmed:
                         stamp = Path(rundir) / f"pre_{step}.cpustamp"
-                        if not stamp.exists():
+                        if not stamp.exists() or stamp.stat().st_mtime < substep_resume._ck_mtime(rundir, step):
                             try:
                                 stamp.write_text(f"{cpu_now:.3f}\n")
                             except OSError:
@@ -236,6 +238,47 @@ def _run_with_checkpoint_stream(driver, stage_tag, rundir, run_fn):
     finally:
         stop.set()
         t.join(timeout=5)
+
+
+@contextlib.contextmanager
+def _noted_sigterm():
+    """Yields a list that gets an entry when this process gets a SIGTERM and lives on. An Airflow task does, and after
+    sledgehammer cancel it only sees that its tool has ended."""
+    import threading
+    handler, noted = getsignal(SIGTERM), []
+    if not callable(handler) or threading.current_thread() is not threading.main_thread():
+        yield noted
+        return
+
+    def note(signum, frame):
+        noted.append(signum)
+        handler(signum, frame)
+
+    signal(SIGTERM, note)
+    try:
+        yield noted
+    finally:
+        signal(SIGTERM, handler)
+
+
+def _then_record_end(stage_tag, rundir, run_fn):
+    """run_fn, or for a stage with checkpoints one that also notes in the rundir how the run ended."""
+    log_name = _STREAM_LOGS.get(stage_tag)
+    if log_name is None:
+        return run_fn
+
+    def run():
+        from hammer.vlsi import substep_resume
+        cut_off = False
+        with _noted_sigterm() as sigterm:
+            try:
+                return run_fn()
+            except KeyboardInterrupt:
+                cut_off = True
+                raise
+            finally:
+                substep_resume.record_end(rundir, log_name, cut_off or bool(sigterm))
+    return run
 
 
 _STAGE_TOOL_ATTRS = {
@@ -528,7 +571,8 @@ def _rebase_restored_scripts(rundir_path: Path, rewrite: Callable[[str], str],
 
 
 def _rebase_restored_paths(rundir_path: Path, output_filename: str,
-                           info=None, stored_name: Optional[str] = None, warn=None) -> int:
+                           info=None, stored_name: Optional[str] = None, warn=None,
+                           work_dir_moves: bool = True) -> int:
     """Point a restored rundir's json outputs at the dir it was restored into.
 
     A blob stored from one build dir carries that dir's absolute paths in its
@@ -541,8 +585,8 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
     current obj_dir, and the stored rundir to this one, in every top-level
     json of the rundir. Paths into the working directory the blob was stored
     from (the RTL and configs a partner pulled into a directory of their own)
-    are pointed at the current working directory the same way. Returns the
-    number of files changed. When the paths
+    are pointed at the current working directory the same way, unless
+    work_dir_moves is False. Returns the number of files changed. When the paths
     cannot be rewritten, or a rundir restored under a new name is a symlink,
     holds a symlinked top-level json or has no path under its stored name, it
     removes the output json (or the symlinked rundir itself) and raises, so
@@ -573,7 +617,7 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
         orig = max(prefixes, key=prefixes.get) if prefixes else None
         same_dir = orig is None or orig == new_dir or os.path.realpath(orig) == os.path.realpath(new_dir)
         obj_moves = not (same_dir and stored == name)
-        orig_work = _stored_work_dir(rundir_path, orig, new_dir)
+        orig_work = _stored_work_dir(rundir_path, orig, new_dir) if work_dir_moves else None
         cwd = _current_dir()
         work_moves = (orig_work is not None and cwd is not None
                       and os.path.realpath(orig_work) != os.path.realpath(cwd))
@@ -623,6 +667,18 @@ def _rebase_restored_paths(rundir_path: Path, output_filename: str,
         raise RuntimeError(f"cannot point the restored paths at {rundir_path}: {e}") from e
 
 
+def rebase_moved_paths(rundir_path: Path, output_filename: str, log: Any) -> None:
+    """Point the jsons and scripts of a rundir at it when its output json names it only in another place, as after its
+    project was copied or moved. Paths out of the build dir stay, as the stage was given them now too."""
+    text = (rundir_path / output_filename).read_text()
+    named = set(re.findall(r'"((?:/[^"/]+)+)/' + re.escape(rundir_path.name) + "/", text))
+    parent = str(rundir_path.parent)
+    if named and not named & {json.dumps(place)[1:-1] for place in (parent, os.path.realpath(parent))}:
+        _rebase_restored_paths(rundir_path, output_filename, warn=log.warning, work_dir_moves=False,
+                               info=lambda _: log.info(f"{rundir_path} was made in another place, so the paths in its "
+                                                       "files now name this one."))
+
+
 def cache_or_run(
     driver: Any,
     stage_tag: str,
@@ -632,6 +688,7 @@ def cache_or_run(
     force_local: bool = False,
     store: bool = True,
     accept: Optional[Callable[[], bool]] = None,
+    refuse: Optional[Callable[[bytes], Optional[str]]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Cache wrapper around a stage's run function.
@@ -652,6 +709,8 @@ def cache_or_run(
             run without storing under the full-stage key.
         accept: Called after a successful run, before storing; False (for
             example a fatal error scan) keeps the run out of the cache.
+        refuse: Called with the archive that the cache has, before anything is
+            restored; a reason instead of None makes it a miss.
 
     Returns:
         (success, output) tuple, identical in shape to run_fn's return value.
@@ -668,6 +727,7 @@ def cache_or_run(
 
     # The stage runs or restores into rundir now, so an older failed store no longer describes what it holds.
     _forget(_pending_path(rundir))
+    run_fn = _then_record_end(stage_tag, rundir, run_fn)
 
     if not is_cache_enabled(driver):
         _info(f"PD cache disabled for {stage_tag} (set HAMMER_PD_CACHE=1 or "
@@ -702,6 +762,10 @@ def cache_or_run(
             # of the saved time below).
             _restore_t0 = time.monotonic()
             blob = pd_store.load_stage_blob(key)
+            reason = refuse(blob[1]) if blob is not None and refuse is not None else None
+            if reason is not None:
+                _info(f"PD cache: {reason}; not using the stored {stage_tag} result.")
+                blob = None
         except Exception as e:
             # Run it as a miss, so the result is stored, or kept for a later skip to store, once the cache is back.
             _warn(f"PD cache: lookup failed ({_brief(e)}); running {stage_tag} normally.")
@@ -870,16 +934,16 @@ def _pending_path(rundir: str) -> Path:
 
 
 def _rundir_state(rundir: str) -> str:
-    """A digest of each file's path, size and mtime in the rundir, but the output and config files every run rewrites
-    after the store."""
+    """A digest of each file's path, size and mtime in the rundir, but the output and config files and the note that
+    every run rewrites after the store."""
     root = Path(rundir)
     digest = hashlib.sha256()
     for top, dirs, files in os.walk(root):
         dirs.sort()
         for name in sorted(files):
             path = Path(top) / name
-            if top == str(root) and re.fullmatch(
-                    r"[\w.-]+-output(\.json|-full\.json|-history\.yml)|full_config\.json|module_config\.json", name):
+            if top == str(root) and (pd_store.is_run_note(name) or re.fullmatch(
+                    r"[\w.-]+-output(\.json|-full\.json|-history\.yml)|full_config\.json|module_config\.json", name)):
                 continue
             try:
                 st = path.lstat()
@@ -949,6 +1013,7 @@ def try_restore_from_cache(
     stage_tag: str,
     rundir: str,
     output_filename: str,
+    refuse: Optional[Callable[[bytes], Optional[str]]] = None,
 ) -> bool:
     """
     Lighter sibling of cache_or_run, used in the "stage_change_check says skip"
@@ -964,6 +1029,7 @@ def try_restore_from_cache(
     This function attempts to restore from cache instead. Returns True if it
     restored a tarball, False if it didn't (cache disabled, no matching blob,
     or restore failed). On True the caller can proceed as if the stage ran.
+    refuse works as in cache_or_run.
     """
     log = getattr(driver, "log", None)
 
@@ -1032,6 +1098,10 @@ def try_restore_from_cache(
         # time from before the fetch so the Postgres/network transfer counts
         _restore_t0 = time.monotonic()
         blob = pd_store.load_stage_blob(key)
+        reason = refuse(blob[1]) if blob is not None and refuse is not None else None
+        if reason is not None:
+            _warn(f"PD cache (skip-path): {reason}; not using the stored {stage_tag} result.")
+            return False
     except Exception as e:
         _warn(f"PD cache (skip-path): lookup failed ({_brief(e)}); not restoring.")
         return False
