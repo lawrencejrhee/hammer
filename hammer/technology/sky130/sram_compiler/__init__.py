@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from pathlib import Path
@@ -14,11 +15,14 @@ from hammer.vlsi import (
 from hammer.tech import Corner, Supplies, Provide
 from hammer.vlsi.units import VoltageValue, TemperatureValue
 from hammer.tech import Library, ExtraLibrary
-from typing import NamedTuple, Dict, Any, List, Optional, Tuple
+from typing import NamedTuple, Dict, Any, List, Optional, Set, Tuple
 from abc import ABCMeta, abstractmethod
 
 
 SKY130_DIR = Path(__file__).parents[1]
+SRAM_FAMILIES = ("sram22", "sky130_sram_")
+# The Sram22 macros with the pins ce and rstb, and those without them
+SRAM22_LISTS = ("sram-cache.json", "extra/sram22/sram-cache.json")
 
 
 class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
@@ -29,27 +33,51 @@ class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
         return 0
 
     def generate_all_srams_and_corners(self) -> bool:
+        self.take_list_of_installed_macros()
         srams = []
         for params in self.input_parameters:
+            if not params.name.startswith(SRAM_FAMILIES):
+                srams.append(params)  # generate_sram reports it, unless a class that extends this one has it
+                continue
             sram_dir = os.path.join(self.macros_dir(params.name), params.name)
             if os.path.isdir(sram_dir):
                 srams.append(params)
             else:
                 self.logger.warning(f"SRAM {params.name} is left out, there is no folder {sram_dir}")
         self.input_parameters = srams
-        self.check_pins([params.name for params in srams])
+        self.check_pins([params.name for params in srams if params.name.startswith(SRAM_FAMILIES)])
         return super().generate_all_srams_and_corners()
 
-    def check_pins(self, sram_names: List[str]) -> None:
-        """ Warn when the list that the project takes its SRAMs from describes another version of the macros. """
-        differing = set()
-        for sram in self.get_setting("vlsi.inputs.sram_parameters"):
+    def take_list_of_installed_macros(self) -> None:
+        """ Load the macros of the other list in SRAM22_LISTS when the project has the whole list of one version of the
+        macros and the folder has the other version. A list that the project made itself stays as it is. """
+        given = self.get_setting("vlsi.inputs.sram_parameters") or []
+        lists = [json.loads((SKY130_DIR / name).read_text()) for name in SRAM22_LISTS]
+        for name, srams, other in zip(reversed(SRAM22_LISTS), lists, reversed(lists)):
+            if all(sram in given for sram in srams) and self.differing_pins(srams) and not self.differing_pins(other):
+                self.logger.info(f"Loading the macros of {SKY130_DIR / name}, which fits the installed ones")
+                names = {sram["name"] for sram in other}
+                kept = [sram for sram in given if sram["name"] not in names and (
+                    sram not in srams or os.path.isdir(os.path.join(self.macros_dir(sram["name"]), sram["name"])))]
+                self.input_parameters = [SRAMParameters.from_setting(sram) for sram in kept + other]
+                return
+
+    def differing_pins(self, srams: List[Dict[str, Any]]) -> Set[str]:
+        """ Return the pins that only the given descriptions or only the installed macros have. """
+        differing: Set[str] = set()
+        for sram in srams:
             model = Path(self.macros_dir(sram["name"])) / sram["name"] / f"{sram['name']}.v"
-            if sram["name"] in sram_names and sram.get("ports") and model.is_file():
+            if sram.get("ports") and model.is_file():
                 listed = {name for port in sram["ports"] for key, name in port.items() if key.endswith("port name")}
                 listed |= {port["name"] for port in sram.get("extra ports", [])}
                 words = set(re.findall(r"\w+", model.read_text(errors="replace")))
                 differing |= (listed - words) | ({"ce", "rstb"} & words - listed)
+        return differing
+
+    def check_pins(self, sram_names: List[str]) -> None:
+        """ Warn when the list that the project takes its SRAMs from describes another version of the macros. """
+        differing = self.differing_pins([sram for sram in self.get_setting("vlsi.inputs.sram_parameters")
+                                         if sram["name"] in sram_names])
         if differing:
             self.logger.warning(f"The SRAM macros and the list in vlsi.inputs.sram_parameters differ in the pins "
                                 f"{', '.join(sorted(differing))}. For a design that was made from this list "
@@ -134,8 +162,11 @@ class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
             if not os.path.exists(gds_file) and os.path.exists(gds_file + ".gz"):
                 gds_file += ".gz"
 
-            # sram22.spice, which the technology loads, has the netlists of all macros
-            merged_spice = os.path.isfile(os.path.join(base_dir, "sram22.spice"))
+            # sram22.spice has the netlists of all macros. The technology loads it, but not with another .tech.json.
+            spice_file: Optional[str] = "{b}/{n}/{n}.spice".format(b=base_dir, n=sram_name)
+            merged_spice = os.path.join(base_dir, "sram22.spice")
+            if os.path.isfile(merged_spice):
+                spice_file = merged_spice if getattr(self.technology, "has_own_config", False) else None
 
             return ExtraLibrary(
                 prefix=None,
@@ -144,7 +175,7 @@ class SKY130SRAMGenerator(HammerSRAMGeneratorTool):
                     nldm_liberty_file=lib_path,
                     lef_file="{b}/{n}/{n}.lef".format(b=base_dir, n=sram_name),
                     gds_file=gds_file,
-                    spice_file=None if merged_spice else "{b}/{n}/{n}.spice".format(b=base_dir, n=sram_name),
+                    spice_file=spice_file,
                     verilog_sim="{b}/{n}/{n}.v".format(b=base_dir, n=sram_name),
                     corner=Corner(
                         nmos=speed_name,
